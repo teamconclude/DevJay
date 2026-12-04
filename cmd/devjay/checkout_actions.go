@@ -14,6 +14,7 @@ import (
 )
 
 type ActionRequest struct {
+	syncedReturnKey      string            // Captured by the In sync menu and retained when toggling deletion.
 	approvedPR           *approvedBranchPR // Supplied only by the card menu or its existing confirmation.
 	preferredMergeMethod string            // Manager preference, used only when no method is explicitly selected.
 
@@ -31,6 +32,7 @@ type ActionRequest struct {
 }
 
 type CheckoutPlan struct {
+	syncedReturnKey                                                    string
 	ApprovedPR                                                         *approvedBranchPR `json:"approvedPR,omitempty"`
 	mergeCommit                                                        string
 	preferredMergeMethod                                               string
@@ -202,7 +204,7 @@ func prepareCheckoutAction(ctx context.Context, path string, req ActionRequest, 
 			return nil, errors.New("A matching origin upstream is required. Publish this branch manually.")
 		}
 		p.Target, p.remote, p.remoteRef, p.trackingRef = s.Tracking, m.Remote, m.Merge, m.Ref
-	case "merged", "approved", "merge-pr", "rebase":
+	case "merged", "approved", "synced", "merge-pr", "rebase":
 		target := m.DefaultBranch
 		if req.Kind == "merged" {
 			if merged == nil {
@@ -228,6 +230,12 @@ func prepareCheckoutAction(ctx context.Context, path string, req ActionRequest, 
 				return nil, errors.New("The approved PR and its upstream must match the current checkout.")
 			}
 			p.ApprovedPR = req.approvedPR
+		}
+		if req.Kind == "synced" {
+			if req.syncedReturnKey == "" || s.syncedReturnKey != req.syncedReturnKey {
+				return nil, errors.New("The branch or its upstream changed. Open the In sync menu again.")
+			}
+			p.syncedReturnKey = req.syncedReturnKey
 		}
 		if p.returnsToBranch() {
 			p.DeleteBranch = req.DeleteBranch
@@ -291,7 +299,7 @@ func prepareCheckoutAction(ctx context.Context, path string, req ActionRequest, 
 	}
 	if p.Kind != "rebase" && !isPushAction(p.Kind) && p.Kind != "replace" && old != "" {
 		if _, err := git(ctx, path, "merge-base", "--is-ancestor", old, p.TargetHead); err != nil {
-			if !p.returnsToBranch() || !exitedWith(err, 1) {
+			if !p.returnsToBranch() || p.Kind == "synced" || !exitedWith(err, 1) {
 				branch := p.Branch
 				if p.returnsToBranch() {
 					branch = p.Target
@@ -335,7 +343,7 @@ func prepareCheckoutAction(ctx context.Context, path string, req ActionRequest, 
 			return nil, errors.New("The branches changed during the check. Review the action again.")
 		}
 	}
-	if err := validateCheckoutPlan(ctx, p, p.Kind == "approved" || p.Kind == "merge-pr"); err != nil {
+	if err := validateCheckoutPlan(ctx, p, p.Kind == "approved" || p.Kind == "synced" || p.Kind == "merge-pr"); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -379,6 +387,16 @@ func validateCheckoutPlan(ctx context.Context, p *CheckoutPlan, checkRemote bool
 	// Still protect a source branch that became the default during confirmation.
 	if p.Kind == "merged" && (s.IsMainBranch || m.DefaultRemote != p.remote) {
 		return errors.New("The return source or remote changed. Review the action again.")
+	}
+	if p.Kind == "synced" {
+		if s.syncedReturnKey == "" || s.syncedReturnKey != p.syncedReturnKey {
+			return errors.New("The checkout no longer matches its confirmed upstream.")
+		}
+		if checkRemote {
+			if err := p.verifySyncedBranch(ctx); err != nil {
+				return err
+			}
+		}
 	}
 	if p.Kind == "approved" || (p.Kind == "merge-pr" && p.mergeCommit == "") {
 		if !p.ApprovedPR.matchesCheckout(s, m) {
@@ -652,10 +670,15 @@ func applyCheckoutAction(ctx context.Context, p *CheckoutPlan) (result CheckoutA
 		}
 	}
 	if p.DeleteBranch {
-		if p.Kind == "approved" {
-			if err := p.ApprovedPR.verifyPublished(ctx, p); err != nil {
-				return fail(fmt.Errorf("Switched to %s and kept the local branch %s. %w", p.Target, p.Branch, err))
-			}
+		var verifyErr error
+		switch p.Kind {
+		case "approved":
+			verifyErr = p.ApprovedPR.verifyPublished(ctx, p)
+		case "synced":
+			verifyErr = p.verifySyncedBranch(ctx)
+		}
+		if verifyErr != nil {
+			return fail(fmt.Errorf("Switched to %s and kept the local branch %s. %w", p.Target, p.Branch, verifyErr))
 		}
 		state, current, err := cleanCheckout(ctx, p.path)
 		if err != nil && current.ReadError == nil && current.Branch == p.Target && current.OID == p.TargetHead && state.Changes > 0 {

@@ -74,7 +74,7 @@ export function siteSuggestions(site) {
   return suggestions;
 }
 
-const returnsToBranch = kind => kind === 'merged' || kind === 'approved' || kind === 'merge-pr';
+const returnsToBranch = kind => kind === 'merged' || kind === 'approved' || kind === 'synced' || kind === 'merge-pr';
 
 export function suggestionSteps(suggestion, deleteBranch) {
   if (suggestion.kind === 'merge-pr') return [
@@ -121,6 +121,7 @@ export function suggestionSteps(suggestion, deleteBranch) {
   ];
   return [
     suggestion.kind === 'approved' ? `Verify that PR #${suggestion.approvedPR.number} is still open and approved and that its remote branch matches your local commit.` :
+      suggestion.kind === 'synced' ? `Verify that the published upstream still points to the same commit as ${suggestion.branch}.` :
       'Check that local work is saved and refresh the remote status.',
     suggestion.replaceDefault ? `Preserve the current ${suggestion.target} tip in a recovery reference, then replace ${suggestion.target} with the confirmed ${suggestion.remoteTarget} version and switch to it.` :
       `Switch to ${suggestion.target} and fast-forward it to the confirmed remote version.`,
@@ -381,6 +382,7 @@ export function mountSuggestedActions(root, close, actionEvent) {
       choosing ? 'Select a branch to review before switching.' :
       kind === 'merge-pr' ? 'This merges the PR on GitHub and deletes the local feature branch after returning. If local cleanup fails, the PR remains merged.' :
       kind === 'approved' ? 'This cleans up your local checkout. The pull request stays open on GitHub.' :
+      kind === 'synced' ? 'The branch stays on the remote. DevJay verifies its published commit before deleting the local branch.' :
       kind === 'switch' ? (site?.git.conflicts ? 'Resolve the conflicted files before switching branches.' :
         site?.git.changes ? 'Stash unfinished edits in your Git client, or commit them if ready, then switch branches. DevJay does not stash or restore edits automatically.' :
         'Switching requires a clean working tree. Your current branch is kept.') :

@@ -43,7 +43,8 @@ type GitStatus struct {
 	Checked       string             `json:"checked"`
 	LocalNote     string             `json:"localNote,omitempty"`
 
-	CanReplaceRemote bool `json:"canReplaceRemote,omitempty"`
+	CanReplaceRemote bool   `json:"canReplaceRemote,omitempty"`
+	syncedReturnKey  string // Pins the checkout and its published upstream for a card-initiated return.
 }
 type gitMeta struct {
 	BranchGeneration                                  string
@@ -341,6 +342,11 @@ func inspectLocal(ctx context.Context, path string) (GitStatus, gitMeta) {
 	m.GitHubRepo = githubRepo(m.RemoteURL)
 	if m.Ref != "" {
 		s.Tracking = strings.TrimPrefix(m.Ref, "refs/remotes/")
+	}
+	if !s.IsMainBranch && m.DefaultRef != "" && m.RemoteURL != "" && m.Comparable &&
+		strings.HasPrefix(m.Ref, "refs/remotes/") && trackedPullRequestBranch(m.Remote, m.Merge) != "" &&
+		s.Ahead == 0 && s.Behind == 0 && s.Changes == 0 && s.Conflicts == 0 {
+		s.syncedReturnKey = m.key()
 	}
 	return s, m
 }

@@ -98,9 +98,6 @@ func (m *siteManager) registerCardMenuEvents() {
 					return
 				}
 				option := makeCardGitOption(req, git)
-				if option != nil && m.siteActionBusy(req.SiteID) {
-					option.DisabledReason = "A Git action is already running for this Site. Wait for it to finish."
-				}
 				if req.BundleID != "" {
 					app, ok := m.requestedDevelopmentApp(req.SiteID, req.BundleID)
 					if !ok {
@@ -111,7 +108,8 @@ func (m *siteManager) registerCardMenuEvents() {
 				actions := cardMenuActions(req, git, option)
 				if m.siteActionBusy(req.SiteID) {
 					for i := range actions {
-						if actions[i].Action == cardMenuSwitchBranch {
+						switch actions[i].Action {
+						case cardMenuSwitchBranch, cardMenuGitAction, cardMenuReturnBranch, cardMenuMergePR:
 							actions[i].Disabled = true
 							actions[i].Hint = "A Git action is already running for this Site. Wait for it to finish."
 						}
@@ -130,11 +128,11 @@ func (m *siteManager) registerCardMenuEvents() {
 						m.setStripMode(stripHidden)
 					case cardMenuHideSites, cardMenuShowSites:
 						m.setSiteWindowsHidden(selected == cardMenuHideSites)
-					case cardMenuGitAction, cardMenuMergePR:
+					case cardMenuGitAction, cardMenuReturnBranch, cardMenuMergePR:
 						if m.siteActionBusy(req.SiteID) {
 							return
 						}
-						if action, ok := option.request(req.SiteID, site.Git); ok {
+						if action, ok := option.requestFor(selected, req.SiteID, site.Git); ok {
 							if selected == cardMenuMergePR {
 								if option.Kind != "approved" || req.Kind != "pr-status" {
 									return

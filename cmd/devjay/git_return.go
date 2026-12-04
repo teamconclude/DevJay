@@ -29,7 +29,26 @@ func (pr pullRequest) approvedReturn(repo string) *approvedBranchPR {
 }
 
 func (p *CheckoutPlan) returnsToBranch() bool {
-	return p.Kind == "merged" || p.Kind == "approved" || p.Kind == "merge-pr"
+	return p.Kind == "merged" || p.Kind == "approved" || p.Kind == "synced" || p.Kind == "merge-pr"
+}
+
+// This also runs after switching, when HEAD describes the destination. Read
+// the original branch by name and verify its configured remote ref directly.
+func (p *CheckoutPlan) verifySyncedBranch(ctx context.Context) error {
+	target, err := defaultBranch(ctx, p.path, p.upstreamRemote)
+	if err != nil || target != p.Target {
+		return errors.New("The default branch changed or could not be verified.")
+	}
+	source, err := readSwitchBranch(ctx, p.path, p.Branch)
+	if err != nil || source.head != p.Head || source.generation != p.branchGeneration ||
+		source.upstream != p.upstreamRef || source.remote != p.upstreamRemote || source.merge != p.upstreamMerge {
+		return fmt.Errorf("Local branch %s or its upstream configuration changed.", p.Branch)
+	}
+	if gitString(ctx, p.path, "remote", "get-url", p.upstreamRemote) != p.remoteURL ||
+		!remoteBranchAt(ctx, p.path, p.upstreamRemote, p.upstreamMerge, p.Head) {
+		return fmt.Errorf("Could not verify that %s still matches its published upstream commit.", p.Branch)
+	}
+	return nil
 }
 
 func (pr *approvedBranchPR) matchesCheckout(s GitStatus, m gitMeta) bool {

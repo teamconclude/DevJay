@@ -58,7 +58,7 @@ func (m *siteManager) prepareAction(req ActionRequest, r *siteRuntime, parent *a
 		m.actionReply(req.RequestID, "The Site is not ready or an action is already running for this Site. Refresh and try again.")
 		return
 	}
-	title := map[string]string{"switch": "Confirm branch switch", "replace": "Confirm branch replacement", "push": "Confirm push", "publish": "Confirm rebased push", "update": "Confirm branch update", "rebase": "Confirm rebase", "rebase-push": "Rebase and push", "merged": "Confirm return to PR target branch", "approved": "Confirm return to default branch", "merge-pr": "Confirm PR merge and return"}[req.Kind]
+	title := map[string]string{"switch": "Confirm branch switch", "replace": "Confirm branch replacement", "push": "Confirm push", "publish": "Confirm rebased push", "update": "Confirm branch update", "rebase": "Confirm rebase", "rebase-push": "Rebase and push", "merged": "Confirm return to PR target branch", "approved": "Confirm return to default branch", "synced": "Confirm return to default branch", "merge-pr": "Confirm PR merge and return"}[req.Kind]
 	if title == "" {
 		m.actionReply(req.RequestID, "Unknown action.")
 		return
@@ -145,15 +145,16 @@ func (m *siteManager) registerCheckoutActions() {
 				m.actionReply(req.RequestID, "Choose a branch from this Site's branch picker before continuing.")
 				return
 			}
-			if req.Kind == "approved" || req.Kind == "merge-pr" {
-				// Only the same approved-PR dialog can re-prepare its action.
-				// Always keep the PR captured from the native menu.
-				if d == nil || d.action == nil || d.action.Plan == nil || d.action.Plan.ApprovedPR == nil ||
+			if req.Kind == "approved" || req.Kind == "merge-pr" || req.Kind == "synced" {
+				// Only the original dialog may re-prepare a card-only return.
+				// Restore its server-side identity when a confirmation option changes.
+				if d == nil || d.action == nil || d.action.Kind != req.Kind || d.action.Plan == nil ||
 					req.Branch != d.action.Plan.Branch || req.Head != d.action.Plan.Head || req.TargetBranch != d.action.Plan.Target {
-					m.actionReply(req.RequestID, "Open this action from the approved branch’s card menu.")
+					m.actionReply(req.RequestID, "Open this action from the branch’s card menu.")
 					return
 				}
 				req.approvedPR = d.action.Plan.ApprovedPR
+				req.syncedReturnKey = d.action.Plan.syncedReturnKey
 			}
 			var parent *application.WebviewWindow
 			if d != nil {
