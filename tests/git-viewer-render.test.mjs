@@ -730,7 +730,7 @@ test('Ignore whitespace is a per-window toggle that rereads the selected diff',(
 });
 
 test('ignored files are hidden from the list, navigation, and initial selection',()=>{
- const files=[file('api_test.go'),file('main.go'),file('client_gen.go'),file('util.go')];
+ const files=[file('api_test.go'),file('main.go'),file('client.spec.js'),file('util.go')];
  const view=viewer(),initial=state({files,file:0,diff:'@@ -1 +1 @@\n-old test\n+hidden test contents'});
  view.render(initial);
  // The first file is ignored: request the first displayed file without painting the ignored diff.
@@ -755,10 +755,10 @@ test('ignored files are hidden from the list, navigation, and initial selection'
  show.checked=false;show.onchange();
  const patterns=view.root.querySelector('.git-ignore-patterns');
  patterns.value='util.go';patterns.oninput();
- assert.deepEqual(list.querySelectorAll('.git-file').map(row=>row.attrs['aria-label'].split(',')[0]),['api_test.go','client_gen.go','main.go']);
+ assert.deepEqual(list.querySelectorAll('.git-file').map(row=>row.attrs['aria-label'].split(',')[0]),['api_test.go','client.spec.js','main.go']);
  assert.equal(view.requests.length,requests);
  // When every file is ignored, explain it instead of showing an ignored diff.
- patterns.value='*.go';patterns.oninput();
+ patterns.value='*.go, *.js';patterns.oninput();
  assert.equal(list.querySelectorAll('.git-file').length,0);
  assert.match(list.textContent,/All 4 changed files are hidden/);
  assert.equal(view.root.querySelector('.git-diff').hidden,true);

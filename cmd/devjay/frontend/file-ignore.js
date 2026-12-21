@@ -1,6 +1,12 @@
 // Ignored-file patterns are shared by Review and Changes/History windows.
 // They only hide rows in DevJay; Git ignore rules and files are unchanged.
-export const defaultReviewIgnorePatterns = '*_test.go\n*_gen.go';
+const scriptExtensions = ['js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'mts', 'cts'];
+export const defaultReviewIgnorePatterns = [
+  '*_test.go',
+  '*_gen.go',
+  ...scriptExtensions.map(ext => `*.test.${ext}, *.spec.${ext}`),
+  ...scriptExtensions.map(ext => `**/__tests__/**/*.${ext}`),
+].join('\n');
 
 // Filename patterns apply in every folder; path patterns are repository-relative.
 // ** crosses folders, while * and ? match within one path component.

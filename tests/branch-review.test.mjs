@@ -739,8 +739,21 @@ test('review file arrows recover document focus and stop after clicking outside 
   assert.equal(dispatchKey(view.document.body,'ArrowDown'),false);
 });
 
+test('default ignores cover JS and TS tests without hiding similarly named source or other file types',()=>{
+  const view=viewer();view.render(state());
+  const defaults=reviewIgnoreMatchers(view.root.querySelector('.br-ignore-patterns').value);
+  for(const ext of ['js','jsx','ts','tsx','mjs','cjs','mts','cts']){
+    for(const path of [`widget.test.${ext}`,`src/components/widget.spec.${ext}`,`__tests__/widget.${ext}`,`src/__tests__/unit/widget.${ext}`]){
+      assert.equal(reviewFileIgnored({path},defaults),true,path);
+    }
+  }
+  for(const path of ['src/widget.tsx','src/contest.js','widget.test.tsx.snap','widget.spec.css','src/__tests__/fixture.json','src/__tests__helpers/widget.ts']){
+    assert.equal(reviewFileIgnored({path},defaults),false,path);
+  }
+});
+
 test('default ignores choose a visible initial file and never reveal a late ignored response',()=>{
-  const view=viewer(),initial=state({files:[{path:'first_test.go'},{path:'client_gen.go'},{path:'app.go'}],review:{...state().review,selected:payload('first_test.go')}});view.render(initial);
+  const view=viewer(),initial=state({files:[{path:'first.test.tsx'},{path:'client_gen.go'},{path:'app.go'}],review:{...state().review,selected:payload('first.test.tsx')}});view.render(initial);
   assert.deepEqual(view.root.querySelectorAll('.br-file').map(n=>n.dataset.path),['app.go']);assert.equal(selectedPath(view),'app.go');
   assert.equal(view.root.querySelector('.br-files-title').textContent,'1 / 3 file');
   assert.equal(view.root.querySelector('.br-ignore-options').querySelector('summary').textContent,'Ignored files · 2 hidden');
@@ -748,7 +761,7 @@ test('default ignores choose a visible initial file and never reveal a late igno
   view.render({...initial,version:2});assert.equal(selectedPath(view),'app.go');assert.equal(view.root.querySelector('.br-file-card').dataset.path,'app.go');
   const show=view.root.querySelector('.br-show-ignored').querySelector('input');show.checked=true;show.onchange();
   assert.equal(view.root.querySelectorAll('.br-file').length,3);
-  view.root.querySelectorAll('.br-file')[0].click();assert.equal(selectedPath(view),'first_test.go');
+  view.root.querySelectorAll('.br-file')[0].click();assert.equal(selectedPath(view),'first.test.tsx');
   show.checked=false;show.onchange();assert.equal(selectedPath(view),'app.go');
 });
 
