@@ -134,7 +134,7 @@ func (m *siteManager) registerCardMenuEvents() {
 						}
 						if action, ok := option.requestFor(selected, req.SiteID, site.Git); ok {
 							if selected == cardMenuMergePR {
-								if option.Kind != "approved" || req.Kind != "pr-status" {
+								if (option.Kind != "approved" && option.Kind != "merge-pr") || req.Kind != "pr-status" {
 									return
 								}
 								action.Kind = "merge-pr"

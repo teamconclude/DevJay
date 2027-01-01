@@ -93,6 +93,7 @@ type GitView struct {
 	Loading       bool         `json:"loading"`
 	root          string
 	base          *BranchBase
+	prBase        pullRequestBase // Copied from the Site before each load.
 }
 
 func validViewKind(kind string) bool {
@@ -306,7 +307,7 @@ func loadGitViewSelection(ctx context.Context, v *GitView, refresh bool, selecti
 			return errors.New("This Site is not an available Git checkout.")
 		}
 		v.root = strings.TrimSpace(string(root))
-		s, m := inspectLocal(ctx, v.root)
+		s, m := inspectLocalBase(ctx, v.root, v.prBase)
 		if m.ReadError != nil {
 			return errors.New("Could not read the checkout. Try Refresh.")
 		}

@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// The default branch is compared with HEAD, independently of the branch's upstream.
+// The PR base or default branch is compared with HEAD, independently of the branch's upstream.
 type BranchBase struct {
 	Branch   string `json:"branch"`
 	Tracking string `json:"tracking"`
@@ -17,37 +17,39 @@ type BranchBase struct {
 }
 
 func inspectBranchBase(ctx context.Context, s GitStatus, m gitMeta) *BranchBase {
-	if m.DefaultRef == "" || s.IsMainBranch || m.Initial || m.Branch == "(detached)" {
+	if m.BaseRef == "" || s.IsMainBranch || m.Initial || m.Branch == "(detached)" {
 		return nil
 	}
-	base := &BranchBase{Branch: m.DefaultBranch, Tracking: strings.TrimPrefix(m.DefaultRef, "refs/remotes/")}
-	base.Head = gitString(ctx, m.Path, "rev-parse", "--verify", m.DefaultRef+"^{commit}")
+	base := &BranchBase{Branch: m.BaseBranch, Tracking: strings.TrimPrefix(m.BaseRef, "refs/remotes/")}
+	base.Head = gitString(ctx, m.Path, "rev-parse", "--verify", m.BaseRef+"^{commit}")
 	if base.Head == "" {
-		base.Note = "Default branch comparison unavailable"
+		base.Note = "Base branch comparison unavailable"
 		return base
 	}
 	out, err := git(ctx, m.Path, "rev-list", "--count", m.OID+".."+base.Head, "--")
 	if err != nil {
-		base.Note = "Default branch comparison unavailable"
+		base.Note = "Base branch comparison unavailable"
 		return base
 	}
 	if _, err := fmt.Sscanf(string(out), "%d", &base.Behind); err != nil {
-		base.Note = "Default branch comparison unavailable"
+		base.Note = "Base branch comparison unavailable"
 	}
 	return base
 }
 
-func refreshDefaultBranch(ctx context.Context, m gitMeta, c *remoteCache) {
-	if m.DefaultRef == "" {
+// Fetch the base from the latest PR lookup, which can be newer than this reading.
+func refreshBaseBranch(ctx context.Context, m gitMeta, c *remoteCache) {
+	m = m.withPullRequestBase(c.PRBase)
+	if m.BaseRef == "" {
 		return
 	}
-	if m.DefaultRef == m.Ref {
+	if m.BaseRef == m.Ref {
 		c.BaseChecked, c.BaseError = c.Checked, c.Error
 		return
 	}
-	_, err := fetchTrackingRef(ctx, m.Path, m.DefaultRemote, "refs/heads/"+m.DefaultBranch, m.DefaultRef, false)
+	_, err := fetchTrackingRef(ctx, m.Path, m.DefaultRemote, "refs/heads/"+m.BaseBranch, m.BaseRef, false)
 	if err != nil {
-		c.BaseError = "Default branch unavailable · cached comparison"
+		c.BaseError = "Base branch unavailable · cached comparison"
 		return
 	}
 	c.BaseError, c.BaseChecked = "", time.Now()

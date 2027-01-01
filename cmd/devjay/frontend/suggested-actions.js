@@ -78,14 +78,14 @@ const returnsToBranch = kind => kind === 'merged' || kind === 'approved' || kind
 
 export function suggestionSteps(suggestion, deleteBranch) {
   if (suggestion.kind === 'merge-pr') return [
-    `Recheck approval and passing checks, then merge PR #${suggestion.approvedPR.number} into ${suggestion.target} on GitHub using ${suggestion.mergeMethod === 'squash' ? 'squash and merge' : suggestion.mergeMethod === 'rebase' ? 'rebase and merge' : 'a merge commit'}.`,
-    suggestion.replaceDefault ? `Fetch the merged ${suggestion.target}, preserve its current local tip in a recovery reference, then replace the local default branch and switch to it.` :
+    `${suggestion.pinnedPR.unreviewed ? 'Recheck that no review is required, no changes are requested and checks pass' : 'Recheck approval and passing checks'}, then merge PR #${suggestion.pinnedPR.number} into ${suggestion.target} on GitHub using ${suggestion.mergeMethod === 'squash' ? 'squash and merge' : suggestion.mergeMethod === 'rebase' ? 'rebase and merge' : 'a merge commit'}.`,
+    suggestion.replaceDefault ? `Fetch the merged ${suggestion.target}, preserve its current local tip in a recovery reference, then replace the local branch and switch to it.` :
       `Fetch the merged ${suggestion.target}, switch to it, and fast-forward the local branch.`,
     `Delete local branch ${suggestion.branch} only after the return succeeds. Keep its commits in a recovery reference.`,
   ];
   if (suggestion.kind === 'rebase-push') return [`Rebase ${suggestion.branch} onto the latest ${suggestion.publishBase || suggestion.target}, then push the branch.`, 'Stop if either branch changes. Keep recovery copies of the original commits.'];
   if (suggestion.kind === 'publish') return [
-    `Fetch the branch and latest ${suggestion.publishBase || 'default branch'}. Test the remote rebase and verify its commits are preserved locally.`,
+    `Fetch the branch and latest ${suggestion.publishBase || 'base branch'}. Test the remote rebase and verify its commits are preserved locally.`,
     'Repeat the checks. Stop on conflicts or unverified history and resolve these manually with Claude or Astra.',
     `Push to ${suggestion.target} using force-with-lease tied to its exact confirmed commit. Keep a local recovery copy.`,
     'Keep local files unchanged. Never retry automatically or overwrite newer remote work.',
@@ -116,11 +116,11 @@ export function suggestionSteps(suggestion, deleteBranch) {
   if (suggestion.kind === 'rebase') return [
     `Fetch ${suggestion.tracking} and check the complete rebase in a temporary checkout.`,
     'Repeat the conflict check against the confirmed commits. Stop for manual rebase and push with Claude or Astra if conflicts are found.',
-    `Rebase ${suggestion.branch} onto the checked default-branch commit, preserving merges. Stop if the checkout or remote changes.`,
+    `Rebase ${suggestion.branch} onto the checked base commit, preserving merges. Stop if the checkout or remote changes.`,
     'Do not push automatically. Previously pushed commits may need a separately confirmed force-with-lease push.',
   ];
   return [
-    suggestion.kind === 'approved' ? `Verify that PR #${suggestion.approvedPR.number} is still open and approved and that its remote branch matches your local commit.` :
+    suggestion.kind === 'approved' ? `Verify that PR #${suggestion.pinnedPR.number} is still open and approved and that its remote branch matches your local commit.` :
       suggestion.kind === 'synced' ? `Verify that the published upstream still points to the same commit as ${suggestion.branch}.` :
       'Check that local work is saved and refresh the remote status.',
     suggestion.replaceDefault ? `Preserve the current ${suggestion.target} tip in a recovery reference, then replace ${suggestion.target} with the confirmed ${suggestion.remoteTarget} version and switch to it.` :
@@ -138,7 +138,7 @@ export function actionLabels(plan, status = 'ready') {
     'rebase-push': {ready:'Rebase and push',preparing:'Checking rebase and push…',running:'Rebasing and pushing…',complete:'Branch rebased and pushed',failed:'Rebase and push stopped',button:'Rebase and push'},
     update: {ready:'Confirm branch update',preparing:'Checking branch update…',running:'Updating branch…',complete:'Branch updated',failed:'Branch update stopped',button:'Update branch'},
     rebase: {ready:'Confirm rebase',preparing:'Checking rebase…',running:'Rebasing branch…',complete:'Branch rebased',failed:'Rebase stopped',button:'Rebase branch'},
-    'merge-pr': {ready:'Confirm PR merge and return',preparing:'Checking PR merge…',running:'Merging PR and returning…',complete:'PR merged and branch returned',failed:'PR merge and return stopped',button:`Merge & return to ${plan.target || 'default branch'}`},
+    'merge-pr': {ready:'Confirm PR merge and return',preparing:'Checking PR merge…',running:'Merging PR and returning…',complete:'PR merged and branch returned',failed:'PR merge and return stopped',button:`Merge & return to ${plan.target || 'PR target branch'}`},
     return: {ready:`Confirm return to ${plan.target || 'PR target branch'}`,preparing:`Checking return to ${plan.target || 'PR target branch'}…`,running:`Returning to ${plan.target || 'PR target branch'}…`,complete:`Returned to ${plan.target || 'PR target branch'}`,failed:'Branch return stopped',button:`Return to ${plan.target}${plan.deleteBranch ? ' & delete branch' : ''}`},
   };
   const label = labels[plan.kind === 'merge-pr' ? plan.kind : returnsToBranch(plan.kind) ? 'return' : plan.kind] || labels.return;
@@ -351,7 +351,7 @@ export function mountSuggestedActions(root, close, actionEvent) {
     updateCountdown(action);
     const p = action?.plan;
     const kind = p?.kind || action?.kind;
-    const labels = actionLabels(p || {kind, target:site?.git.defaultBranch}, action?.status);
+    const labels = actionLabels(p || {kind, target:action?.target}, action?.status);
     const compact = kind === 'rebase-push' || kind === 'publish';
     const choosing = kind === 'switch' && action?.status === 'choosing';
     heading.textContent = kind === 'switch' && ['loading-branches','choosing'].includes(action?.status) ? 'Switch branch' : action ? labels.title : 'Confirm action';
@@ -462,6 +462,7 @@ export function mountSuggestedActions(root, close, actionEvent) {
       }
       confirmationDetails.replaceChildren(detailsSummary, el('p', 'help copyable', revisions), list);
       plan.replaceChildren(confirmationDetails);
+      if (p.kind === 'merge-pr' && p.pinnedPR.unreviewed) plan.append(el('p', 'warning unreviewed', `Not reviewed: nobody has approved PR #${p.pinnedPR.number}. GitHub does not require a review to merge it into ${p.target}.`));
       if (p.deleteBranch) plan.append(el('p', 'warning', `This also deletes local branch ${p.branch}. A recovery reference will retain its commits.`));
       if (returnsToBranch(p.kind) && p.replaceDefault) plan.append(el('p', 'warning default-return', `Local ${p.target} has ${p.localAhead} ${p.localAhead === 1 ? 'commit' : 'commits'} outside ${p.remoteTarget}'s history. Their changes may already exist upstream under different commit IDs. All current ${p.target} commits will be retained in a separate recovery reference; only the remote version will be used for ${p.target}.`));
       if (p.kind === 'replace') plan.append(el('p', 'warning', 'The local branch will use the rewritten remote history. Its old commits will be kept in a recovery reference.'));

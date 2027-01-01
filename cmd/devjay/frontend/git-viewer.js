@@ -152,7 +152,7 @@ export function localHistoryContext(v) {
   return `Local-only commits compared with ${v.tracking || 'the upstream'}${v.comparisonOnly ? ' · No upstream configured; cached comparison' : ''}`;
 }
 export function commitPresenceLabel(presence, v = {}) {
-  if (presence === 'inherited') return `✓ On ${v.branchWork?.base || 'default branch'}`;
+  if (presence === 'inherited') return `✓ On ${v.branchWork?.base || 'base branch'}`;
   if (v.counts?.local > 0 && v.incomingCount > 0) {
     if (presence === 'outgoing') return '↑ Local only';
     if (presence === 'incoming') return '↓ Remote only';

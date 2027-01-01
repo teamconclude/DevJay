@@ -76,7 +76,7 @@ func loadBranchReview(ctx context.Context, v *GitView, baseRef string, ignoreWhi
 	if err != nil {
 		return errors.New("The checkout folder is unavailable.")
 	}
-	status, meta := inspectLocal(ctx, v.root)
+	status, meta := inspectLocalBase(ctx, v.root, v.prBase)
 	if meta.ReadError != nil {
 		return errors.New("Could not read the checkout. Try Refresh.")
 	}

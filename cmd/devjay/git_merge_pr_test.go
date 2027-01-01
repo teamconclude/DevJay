@@ -40,6 +40,16 @@ func newMergePRFixture(t *testing.T, method ...string) mergePRFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(method) > 1 {
+		// GitHub's default is another branch than the PR's base. It has commits
+		// that never return to develop.
+		fixtureGit(t, seed, "switch", "-c", method[1], base)
+		fixtureGit(t, seed, "commit", "--allow-empty", "-m", "publish")
+		fixtureGit(t, seed, "push", "origin", method[1])
+		fixtureGit(t, seed, "switch", "--detach", merged)
+		fixtureGit(t, repo, "fetch", "origin")
+		fixtureGit(t, repo, "remote", "set-head", "origin", method[1])
+	}
 	installGitShim(t, `case "$*" in *" remote get-url origin") echo https://github.com/team/project.git; exit 0;; esac`)
 	dir := t.TempDir()
 	write := func(name string, v any) {
@@ -105,7 +115,7 @@ esac
 	req := actionRequest(t, repo, "merge-pr")
 	req.TargetBranch = "develop"
 	req.DeleteBranch = true
-	req.approvedPR = &approvedBranchPR{Number: 42, repo: "team/project", branch: "feature", base: "develop", head: head}
+	req.pinnedPR = &branchPR{Number: 42, repo: "team/project", branch: "feature", base: "develop", head: head}
 	return mergePRFixture{repo, seed, dir, head, base, merged, req, write}
 }
 func (f mergePRFixture) calls(t *testing.T) string {
@@ -329,4 +339,194 @@ func TestMergePRReportsPartialAndUncertainResultsWithoutLocalDeletion(t *testing
 			}
 		})
 	}
+}
+
+func TestMergePRIntoNonDefaultBase(t *testing.T) {
+	ctx := context.Background()
+	production := func(t *testing.T, f mergePRFixture) string {
+		t.Helper()
+		if s, m := inspectLocal(ctx, f.repo); s.DefaultBranch != "production" || m.BaseBranch != "production" {
+			t.Fatalf("fixture default is %q", s.DefaultBranch)
+		}
+		return fixtureGit(t, f.repo, "rev-parse", "origin/production")
+	}
+	for _, mode := range []string{"merge", "squash", "rebase", "missing-base", "diverged-base"} {
+		t.Run(mode, func(t *testing.T) {
+			method := "merge"
+			if validMergeMethod(mode) {
+				method = mode
+			}
+			f := newMergePRFixture(t, method, "production")
+			published, oldBase := production(t, f), ""
+			switch mode {
+			case "missing-base": // Never fetched and never checked out here.
+				fixtureGit(t, f.repo, "branch", "-D", "develop")
+				fixtureGit(t, f.repo, "update-ref", "-d", "refs/remotes/origin/develop")
+			case "diverged-base":
+				fixtureGit(t, f.repo, "switch", "develop")
+				fixtureGit(t, f.repo, "commit", "--allow-empty", "-m", "local only")
+				oldBase = fixtureGit(t, f.repo, "rev-parse", "HEAD")
+				fixtureGit(t, f.repo, "switch", "feature")
+			}
+			p := f.prepare(t)
+			if p.Target != "develop" || p.TargetHead != f.base || p.MergeMethod != method || p.ReplaceDefault != (oldBase != "") || strings.Contains(f.calls(t), "PUT") {
+				t.Fatalf("wrong confirmation: %+v", p)
+			}
+			result := applyCheckoutAction(ctx, p)
+			if result.Status != "complete" || result.CurrentBranch != "develop" || result.CurrentHead != f.merged || strings.Count(f.calls(t), "PUT ") != 1 {
+				t.Fatalf("unexpected result: %+v", result)
+			}
+			if fixtureGit(t, f.repo, "rev-parse", "--abbrev-ref", "develop@{upstream}") != "origin/develop" {
+				t.Fatal("returned branch does not track the PR base")
+			}
+			if tip, _ := refHead(ctx, f.repo, "refs/heads/feature"); tip != "" || fixtureGit(t, f.repo, "rev-parse", result.Recovery) != f.head {
+				t.Fatal("feature branch retained or recovery missing")
+			}
+			if oldBase != "" && fixtureGit(t, f.repo, "rev-parse", result.DefaultRecovery) != oldBase {
+				t.Fatal("the replaced base lost its local commit")
+			}
+			if !remoteBranchAt(ctx, f.repo, "origin", "refs/heads/production", published) {
+				t.Fatal("the default branch changed")
+			}
+			if tip, _ := refHead(ctx, f.repo, "refs/heads/production"); tip != "" {
+				t.Fatal("the default branch was checked out")
+			}
+		})
+	}
+
+	stopped := func(t *testing.T, f mergePRFixture, p *CheckoutPlan) {
+		t.Helper()
+		result := applyCheckoutAction(ctx, p)
+		if result.Status != "failed" || result.CurrentBranch != "feature" || result.CurrentHead != f.head || strings.Contains(f.calls(t), "PUT") {
+			t.Fatalf("unsafe merge: %+v calls=%s", result, f.calls(t))
+		}
+	}
+	t.Run("retargeted", func(t *testing.T) { // To the default, at the same approved commit.
+		f := newMergePRFixture(t, "merge", "production")
+		published, p := production(t, f), f.prepare(t)
+		b, err := os.ReadFile(filepath.Join(f.dir, "pr.json"))
+		var pr map[string]any
+		if err != nil || json.Unmarshal(b, &pr) != nil {
+			t.Fatal("unreadable fixture", err)
+		}
+		pr["baseRefName"], pr["baseRefOid"] = "production", published
+		f.write("pr.json", pr)
+		stopped(t, f, p)
+	})
+	t.Run("source became default", func(t *testing.T) {
+		f := newMergePRFixture(t, "merge", "production")
+		p := f.prepare(t)
+		fixtureGit(t, f.repo, "remote", "set-head", "origin", "feature")
+		stopped(t, f, p)
+		if _, err := prepareCheckoutAction(ctx, f.repo, f.request, nil); err == nil {
+			t.Fatal("prepared deletion of the default branch")
+		}
+	})
+	t.Run("wrong target", func(t *testing.T) {
+		f := newMergePRFixture(t, "merge", "production")
+		for _, change := range []func(*ActionRequest){
+			func(r *ActionRequest) { r.TargetBranch = "production" },
+			func(r *ActionRequest) { r.pinnedPR = nil },
+			func(r *ActionRequest) { r.pinnedPR.base = "" },
+			func(r *ActionRequest) { r.pinnedPR.base, r.TargetBranch = "feature", "feature" },
+			func(r *ActionRequest) { r.pinnedPR.base, r.TargetBranch = "@{-1}", "@{-1}" },
+			func(r *ActionRequest) { r.pinnedPR.base, r.TargetBranch = "production", "production" },
+		} {
+			req, pr := f.request, *f.request.pinnedPR
+			req.pinnedPR = &pr
+			change(&req)
+			if p, err := prepareCheckoutAction(ctx, f.repo, req, nil); err == nil || strings.Contains(f.calls(t), "PUT") {
+				t.Fatalf("prepared a merge that GitHub does not describe: %+v", p)
+			}
+		}
+	})
+	t.Run("approved cleanup", func(t *testing.T) {
+		f := newMergePRFixture(t, "merge", "production")
+		req := f.request
+		req.Kind = "approved"
+		p, err := prepareCheckoutAction(ctx, f.repo, req, nil)
+		if err != nil || p.Target != "develop" {
+			t.Fatalf("wrong cleanup: %+v, %v", p, err)
+		}
+		result := applyCheckoutAction(ctx, p)
+		if result.Status != "complete" || result.CurrentBranch != "develop" || result.CurrentHead != f.base || strings.Contains(f.calls(t), "PUT") {
+			t.Fatalf("cleanup failed or merged the PR: %+v", result)
+		}
+		if tip, _ := refHead(ctx, f.repo, "refs/heads/feature"); tip != "" || !remoteBranchAt(ctx, f.repo, "origin", "refs/heads/feature", f.head) {
+			t.Fatal("wrong branch cleanup")
+		}
+	})
+}
+
+func TestMergeUnreviewedPR(t *testing.T) {
+	ctx := context.Background()
+	fixture := func(t *testing.T) (mergePRFixture, func(map[string]any)) {
+		t.Helper()
+		f := newMergePRFixture(t, "rebase", "production")
+		f.request.pinnedPR.Unreviewed = true
+		change := func(fields map[string]any) {
+			t.Helper()
+			b, err := os.ReadFile(filepath.Join(f.dir, "pr.json"))
+			var pr map[string]any
+			if err != nil || json.Unmarshal(b, &pr) != nil {
+				t.Fatal("unreadable fixture", err)
+			}
+			for k, v := range fields {
+				pr[k] = v
+			}
+			f.write("pr.json", pr)
+		}
+		change(map[string]any{"reviewDecision": "", "latestReviews": []map[string]string{{"state": "COMMENTED"}}})
+		return f, change
+	}
+	t.Run("merge", func(t *testing.T) {
+		f, _ := fixture(t)
+		p := f.prepare(t)
+		if b, err := json.Marshal(p); err != nil || !strings.Contains(string(b), `"pinnedPR":{"number":42,"unreviewed":true}`) {
+			t.Fatalf("the confirmation cannot disclose the missing approval: %s", b)
+		}
+		result := applyCheckoutAction(ctx, p)
+		if result.Status != "complete" || result.CurrentBranch != "develop" || result.CurrentHead != f.merged || strings.Count(f.calls(t), "PUT ") != 1 {
+			t.Fatalf("unexpected result: %+v", result)
+		}
+	})
+	for name, fields := range map[string]map[string]any{
+		"review required":   {"reviewDecision": "REVIEW_REQUIRED"},
+		"changes requested": {"reviewDecision": "CHANGES_REQUESTED"},
+		"undecided changes": {"latestReviews": []map[string]string{{"state": "APPROVED"}, {"state": "CHANGES_REQUESTED"}}},
+		"draft":             {"isDraft": true},
+		"blocked":           {"mergeStateStatus": "BLOCKED"},
+		"checks":            {"mergeStateStatus": "UNSTABLE"},
+		"conflict":          {"mergeable": "CONFLICTING"},
+		"new commit":        {"headRefOid": strings.Repeat("a", 40)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, change := fixture(t)
+			p := f.prepare(t)
+			change(fields)
+			if result := applyCheckoutAction(ctx, p); result.Status != "failed" || result.CurrentBranch != "feature" || strings.Contains(f.calls(t), "PUT") {
+				t.Fatalf("unsafe merge: %+v", result)
+			}
+			if _, err := prepareCheckoutAction(ctx, f.repo, f.request, nil); err == nil {
+				t.Fatal("prepared a merge GitHub does not consider ready")
+			}
+		})
+	}
+	t.Run("withdrawn approval", func(t *testing.T) { // Was confirmed as approved.
+		f, change := fixture(t)
+		change(map[string]any{"reviewDecision": "APPROVED"})
+		f.request.pinnedPR.Unreviewed = false
+		p := f.prepare(t)
+		change(map[string]any{"reviewDecision": ""})
+		if result := applyCheckoutAction(ctx, p); result.Status != "failed" || strings.Contains(f.calls(t), "PUT") {
+			t.Fatalf("merged without the confirmed approval: %+v", result)
+		}
+	})
+	t.Run("cleanup needs approval", func(t *testing.T) {
+		f, _ := fixture(t)
+		f.request.Kind = "approved"
+		if _, err := prepareCheckoutAction(ctx, f.repo, f.request, nil); err == nil {
+			t.Fatal("unreviewed PR accepted as approved")
+		}
+	})
 }

@@ -25,24 +25,29 @@ func (c SiteConfig) mergeMethod() string {
 // Read-only checks during preparation and again immediately before merging.
 // GitHub still enforces its rules when the expected-head merge is submitted.
 func checkPRMerge(ctx context.Context, p *CheckoutPlan) error {
-	pr := p.ApprovedPR
+	pr := p.PinnedPR
 	if pr == nil || !prReviewSHA.MatchString(pr.head) {
-		return errors.New("The approved PR identity is unavailable. Reopen its card menu.")
+		return errors.New("The PR identity is unavailable. Reopen its card menu.")
 	}
 	if !strings.EqualFold(githubRepo(p.remoteURL), pr.repo) {
-		return errors.New("The default branch's remote does not match the PR repository. Review the remote configuration before merging.")
+		return errors.New("The base branch's remote does not match the PR repository. Review the remote configuration before merging.")
 	}
 	var current struct {
 		pullRequest
 		MergeStateStatus, BaseRefOid string
+		LatestReviews                []struct{ State string }
 	}
 	out, err := runCommand(ctx, 15*time.Second, "gh", "pr", "view", strconv.Itoa(pr.Number), "--repo", "github.com/"+pr.repo,
-		"--json", approvedPRFields+",mergeable,mergeStateStatus,baseRefOid")
+		"--json", pinnedPRFields+",mergeable,mergeStateStatus,baseRefOid,latestReviews")
 	if err != nil || json.Unmarshal(out, &current) != nil {
 		return errors.New("Could not check the PR's merge readiness on GitHub.")
 	}
-	if latest := current.approvedReturn(pr.repo); latest == nil || *latest != *pr || current.BaseRefOid != p.TargetHead {
+	if latest := current.pin(pr.repo); latest == nil || *latest != *pr || current.BaseRefOid != p.TargetHead {
 		return errors.New("The PR, approval, or base branch changed. Reopen the action to review it again.")
+	}
+	// Without required reviews, do not rely on the decision alone.
+	if pr.Unreviewed && slices.ContainsFunc(current.LatestReviews, func(r struct{ State string }) bool { return r.State == "CHANGES_REQUESTED" }) {
+		return errors.New("A reviewer requested changes on this PR. Resolve the review on GitHub, then reopen the action.")
 	}
 	if current.Mergeable != "MERGEABLE" || current.MergeStateStatus != "CLEAN" {
 		return errors.New("GitHub has not marked this PR ready to merge with passing checks. Resolve conflicts, pending or failing checks, and branch requirements on GitHub, then reopen the action.")
@@ -99,7 +104,7 @@ func mergePRAndRefreshTarget(ctx context.Context, p *CheckoutPlan) error {
 	if err := validateCheckoutPlan(ctx, p, true); err != nil {
 		return err
 	}
-	pr := p.ApprovedPR
+	pr := p.PinnedPR
 	endpoint := fmt.Sprintf("repos/%s/pulls/%d", pr.repo, pr.Number)
 	var response struct {
 		Merged bool
@@ -130,11 +135,11 @@ func mergePRAndRefreshTarget(ctx context.Context, p *CheckoutPlan) error {
 		return err
 	}
 	if _, err := fetchTrackingRef(ctx, p.path, p.remote, p.remoteRef, p.trackingRef, true); err != nil {
-		return fmt.Errorf("Could not fetch the merged %s. The local feature branch was kept; refresh and return to the default branch separately.", p.Target)
+		return fmt.Errorf("Could not fetch the merged %s. The local feature branch was kept; refresh and return to it separately.", p.Target)
 	}
 	tip := gitString(ctx, p.path, "rev-parse", "--verify", p.trackingRef+"^{commit}")
 	if tip == "" {
-		return errors.New("The merged default branch is unavailable locally. The feature branch was kept.")
+		return fmt.Errorf("The merged %s is unavailable locally. The feature branch was kept.", p.Target)
 	}
 	// Preserve the checked base and verified result. Squash and rebase create
 	// new commit IDs; the original feature commits remain in the recovery ref.
@@ -144,7 +149,7 @@ func mergePRAndRefreshTarget(ctx context.Context, p *CheckoutPlan) error {
 	}
 	for _, ancestor := range ancestors {
 		if _, err := git(ctx, p.path, "merge-base", "--is-ancestor", ancestor, tip); err != nil {
-			return errors.New("The fetched default branch does not preserve the confirmed merge and branch history. The local feature branch was kept; inspect GitHub before returning.")
+			return fmt.Errorf("The fetched %s does not preserve the confirmed merge and branch history. The local feature branch was kept; inspect GitHub before returning.", p.Target)
 		}
 	}
 	p.TargetHead = tip

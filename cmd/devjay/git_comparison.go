@@ -22,8 +22,8 @@ func inspectHistoryComparison(ctx context.Context, m gitMeta) (*HistoryCompariso
 	}
 	matching := "refs/remotes/" + m.DefaultRemote + "/" + m.Branch
 	args := []string{"for-each-ref", "--format=%(refname)%00%(objectname)", "--", matching}
-	if m.DefaultRef != "" {
-		args = append(args, m.DefaultRef)
+	if m.BaseRef != "" {
+		args = append(args, m.BaseRef)
 	}
 	out, err := git(ctx, m.Path, args...)
 	if err != nil {
@@ -40,11 +40,11 @@ func inspectHistoryComparison(ctx context.Context, m gitMeta) (*HistoryCompariso
 		}
 		heads[ref] = head
 	}
-	// Prefer a published branch of the same name; otherwise use the remote default.
+	// Prefer a published branch of the same name; otherwise use the base branch.
 	// Only exact refs count: for-each-ref can also return descendants of a prefix.
 	ref := matching
 	if heads[ref] == "" {
-		ref = m.DefaultRef
+		ref = m.BaseRef
 	}
 	if heads[ref] == "" {
 		return nil, nil

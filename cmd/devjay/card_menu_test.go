@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -52,7 +53,7 @@ func TestInSyncMenuOpensBranchPickerAfterView(t *testing.T) {
 	for _, main := range []bool{false, true} {
 		status := GitStatus{Branch: "feature", Head: "tip", Summary: "Up to date", IsMainBranch: main}
 		req := cardMenuRequest{SiteID: "a", Kind: "sync-status"}
-		for _, option := range []*cardGitOption{nil, {Kind: "approved", Target: "main", approvedPR: &approvedBranchPR{Number: 42}}} {
+		for _, option := range []*cardGitOption{nil, {Kind: "approved", Target: "main", pinnedPR: &branchPR{Number: 42}}} {
 			items := cardMenuActions(req, status, option)
 			if len(items) < 2 || items[0].Action != cardMenuView || items[1].Action != cardMenuSwitchBranch || items[1].Title != "Switch branch…" {
 				t.Fatalf("wrong In sync menu order: %+v", items)
@@ -131,7 +132,7 @@ func TestCardRebaseRequiresTheClickedBaseAndUnchangedCheckout(t *testing.T) {
 
 func TestCardMenuContentsAndPrimaryAction(t *testing.T) {
 	update := &cardGitOption{Kind: "update", Branch: "develop"}
-	approved := &cardGitOption{Kind: "approved", Target: "develop", approvedPR: &approvedBranchPR{Number: 42}}
+	approved := &cardGitOption{Kind: "approved", Target: "develop", pinnedPR: &branchPR{Number: 42}}
 	for _, tc := range []struct {
 		req     cardMenuRequest
 		git     GitStatus
@@ -655,13 +656,13 @@ func TestApprovedReturnCardMenu(t *testing.T) {
 			t.Fatalf("wrong actions for %v: %+v", menu, option)
 		}
 		req, ok := option.request("s", status)
-		if !ok || req.Kind != "approved" || !req.DeleteBranch || req.approvedPR.Number != 42 || req.TargetBranch != "develop" {
+		if !ok || req.Kind != "approved" || !req.DeleteBranch || req.pinnedPR.Number != 42 || req.TargetBranch != "develop" {
 			t.Fatalf("wrong preparation: %+v", req)
 		}
 		for _, change := range []func(*GitStatus){
 			func(s *GitStatus) { s.Ahead++ }, func(s *GitStatus) { s.Behind++ }, func(s *GitStatus) { s.Changes++ },
 			func(s *GitStatus) { s.Conflicts++ }, func(s *GitStatus) { s.RemoteNote = "stale" }, func(s *GitStatus) { s.LocalNote = "cached" },
-			func(s *GitStatus) { s.Head = "other" }, func(s *GitStatus) { s.DefaultBranch = "main" }, func(s *GitStatus) { s.IsMainBranch = true },
+			func(s *GitStatus) { s.Head = "other" }, func(s *GitStatus) { s.DefaultBranch = "feature" }, func(s *GitStatus) { s.IsMainBranch = true },
 			func(s *GitStatus) { s.Tracking = "another/feature" }, func(s *GitStatus) { s.Branch = "other" }, func(s *GitStatus) { s.PullRequests = nil },
 		} {
 			changed := status
@@ -674,6 +675,101 @@ func TestApprovedReturnCardMenu(t *testing.T) {
 	for _, target := range []cardMenuRequest{{Kind: "site", Number: 42}, {Kind: "site", BundleID: "app"}, {Kind: "review-status", Number: 42}, {Kind: "return-status"}, {Kind: "pr-status", Number: 43}} {
 		if got := makeCardGitOption(target, status); got != nil {
 			t.Fatalf("unrelated menu %+v has action %+v", target, got)
+		}
+	}
+}
+
+// An Approved row acts on its own PR, whatever the repository default is. A
+// branch menu names no PR, so it only follows the branch's comparison base.
+func TestApprovedReturnFollowsPullRequestBase(t *testing.T) {
+	approved := func(number int, base string) string {
+		return fmt.Sprintf(`{"number":%d,"state":"OPEN","reviewDecision":"APPROVED","headRefName":"feature","baseRefName":%q,"headRefOid":"tip","headRepositoryOwner":{"login":"team"},"headRepository":{"nameWithOwner":"team/project"}}`, number, base)
+	}
+	status := func(base pullRequestBase, prs ...string) GitStatus {
+		return GitStatus{Branch: "feature", Head: "tip", DefaultBranch: "production", Summary: "Up to date", Tracking: "origin/feature", prBase: base,
+			PullRequests: openPullRequestLinks([]byte("["+strings.Join(prs, ",")+"]"), "team/project")}
+	}
+	develop := pullRequestBase{"key", "develop"}
+	row := func(number int) cardMenuRequest { return cardMenuRequest{Kind: "pr-status", Number: number} }
+
+	single := status(develop, approved(42, "develop"))
+	for _, menu := range []cardMenuRequest{row(42), {Kind: "branch"}, {Kind: "auto"}} {
+		req, ok := makeCardGitOption(menu, single).request("s", single)
+		if !ok || req.Kind != "approved" || req.TargetBranch != "develop" || req.pinnedPR.base != "develop" {
+			t.Fatalf("%+v does not return to the PR base: %+v", menu, req)
+		}
+	}
+	items := cardMenuActions(row(42), single, makeCardGitOption(row(42), single))
+	if items[0].Action != cardMenuMergePR || items[0].Title != "Merge PR #42 & return to develop…" || !strings.Contains(items[0].Hint, "return to develop,") {
+		t.Fatalf("merge does not name the PR base: %+v", items[0])
+	}
+	option := makeCardGitOption(row(42), single)
+	if retargeted := status(pullRequestBase{"key", "release"}, approved(42, "release")); func() bool { _, ok := option.request("s", retargeted); return ok }() {
+		t.Fatal("a stale menu accepted a retargeted PR")
+	}
+
+	// Two approved PRs: each row keeps its own target. The branch menu follows
+	// the default branch, because the PRs do not agree on another base.
+	both := status(pullRequestBase{}, approved(42, "develop"), approved(43, "production"))
+	for number, target := range map[int]string{42: "develop", 43: "production"} {
+		if option := makeCardGitOption(row(number), both); option == nil || option.Target != target || option.pinnedPR.Number != number {
+			t.Fatalf("PR #%d has the wrong target: %+v", number, option)
+		}
+	}
+	if option := makeCardGitOption(cardMenuRequest{Kind: "branch"}, both); option == nil || option.pinnedPR.Number != 43 {
+		t.Fatalf("branch menu chose a PR outside its comparison base: %+v", option)
+	}
+	// A local branch named like the base cannot return to itself.
+	self := single
+	self.Branch = "develop"
+	if makeCardGitOption(row(42), self) != nil {
+		t.Fatal("offered a return from a branch to itself")
+	}
+}
+
+func TestUnreviewedPullRequestOffersOnlyAnExplicitMerge(t *testing.T) {
+	status := func(decision string) GitStatus {
+		data := fmt.Sprintf(`[{"number":42,"state":"OPEN","reviewDecision":%q,"headRefName":"feature","baseRefName":"develop","headRefOid":"tip","headRepositoryOwner":{"login":"team"},"headRepository":{"nameWithOwner":"team/project"}}]`, decision)
+		return GitStatus{Branch: "feature", Head: "tip", DefaultBranch: "production", Summary: "Up to date", Tracking: "origin/feature", prBase: pullRequestBase{"key", "develop"},
+			syncedReturnKey: "key", PullRequests: openPullRequestLinks([]byte(data), "team/project")}
+	}
+	row, open := cardMenuRequest{Kind: "pr-status", Number: 42}, status("")
+	option := makeCardGitOption(row, open)
+	items := cardMenuActions(row, open, option)
+	if len(items) != 3 || items[0].Action != cardMenuOpenPR || items[1].Action != cardMenuMergePR || items[2].Action != cardMenuOpenPRNew {
+		t.Fatalf("a plain click must open the PR, not merge it: %+v", items)
+	}
+	if items[1].Title != "Merge PR #42 & return to develop…" || !strings.Contains(items[1].Hint, "without an approval") || items[1].Disabled {
+		t.Fatalf("unreviewed merge is not disclosed: %+v", items[1])
+	}
+	if !validCardMenuSelection(items, row, cardMenuMergePR, open.PullRequests[0], open) || validCardMenuSelection(items, row, cardMenuGitAction, open.PullRequests[0], open) {
+		t.Fatal("wrong selectable actions")
+	}
+	req, ok := option.requestFor(cardMenuMergePR, "s", open)
+	if !ok || req.Kind != "merge-pr" || req.TargetBranch != "develop" || !req.pinnedPR.Unreviewed {
+		t.Fatalf("wrong preparation: %+v", req)
+	}
+	// A review decision, edits or a new commit require reopening the menu.
+	edited, moved := open, open
+	edited.Changes, moved.Head = 1, "other"
+	for _, changed := range []GitStatus{status("APPROVED"), status("REVIEW_REQUIRED"), status("CHANGES_REQUESTED"), edited, moved} {
+		if _, ok := option.requestFor(cardMenuMergePR, "s", changed); ok {
+			t.Fatalf("stale merge accepted: %+v", changed)
+		}
+	}
+	for _, decision := range []string{"REVIEW_REQUIRED", "CHANGES_REQUESTED"} {
+		current := status(decision)
+		for _, item := range cardMenuActions(row, current, makeCardGitOption(row, current)) {
+			if item.Action == cardMenuMergePR {
+				t.Fatalf("%s offered a merge", decision)
+			}
+		}
+	}
+	// Other menus keep the ordinary return, which never claims an approval.
+	for _, kind := range []string{"branch", "auto", "sync-status"} {
+		menu := cardMenuRequest{Kind: kind}
+		if option := makeCardGitOption(menu, open); option == nil || option.Kind != "synced" || option.pinnedPR != nil {
+			t.Fatalf("%s menu: %+v", kind, option)
 		}
 	}
 }

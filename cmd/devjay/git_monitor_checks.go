@@ -40,7 +40,7 @@ func pullRequestHeads(data []byte, repo string) map[int]string {
 // Full refreshes and lightweight checks must observe the same PR fields.
 func listOpenBranchPRs(ctx context.Context, m gitMeta) ([]byte, error) {
 	return runCommand(ctx, 15*time.Second, "gh", "pr", "list", "--repo", m.GitHubRepo, "--head", m.pullRequestBranch(),
-		"--state", "open", "--limit", "20", "--json", approvedPRFields+",statusCheckRollup,mergeable")
+		"--state", "open", "--limit", "20", "--json", pinnedPRFields+",statusCheckRollup,mergeable")
 }
 
 // Recent interaction uses a small status query without a
@@ -55,7 +55,7 @@ func refreshPullRequestChecks(ctx context.Context, m gitMeta, cache *remoteCache
 		for i := range cache.PullRequests {
 			cache.PullRequests[i].CIState = "unknown"
 			cache.PullRequests[i].MergeConflict = false
-			cache.PullRequests[i].approvedReturn = nil
+			cache.PullRequests[i].pinned = nil
 		}
 		return false
 	}
@@ -63,6 +63,10 @@ func refreshPullRequestChecks(ctx context.Context, m gitMeta, cache *remoteCache
 	full := len(heads) != len(cache.CheckHeads)
 	for number, head := range heads {
 		full = full || head == "" || head != cache.CheckHeads[number]
+	}
+	// A retargeted PR needs its new base fetched before it can be compared.
+	if cache.updatePullRequestBase(ctx, m, out) {
+		full = true
 	}
 	// Reports for another pushed head cannot retain a current-finding claim.
 	var reviews []ReviewFindings
