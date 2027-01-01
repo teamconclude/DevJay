@@ -7,7 +7,9 @@ static NSDictionary *editor_info(NSURL *url, BOOL allowOther) {
     if (!url || ![url.pathExtension.lowercaseString isEqualToString:@"app"]) return nil;
     NSBundle *bundle = [NSBundle bundleWithURL:url];
     NSString *identifier = bundle.bundleIdentifier;
-    if (!identifier || !bundle.executablePath) return nil;
+    // An app's Info.plist can hold any type. A date or data value would make the
+    // JSON conversion below raise an exception.
+    if (![identifier isKindOfClass:NSString.class] || !bundle.executablePath) return nil;
     NSSet *known = [NSSet setWithArray:@[@"com.microsoft.VSCode", @"com.microsoft.VSCodeInsiders", @"com.vscodium", @"dev.zed.Zed", @"dev.zed.Zed-Preview", @"com.todesktop.230313mzl4w4u92", @"com.exafunction.windsurf", @"com.google.antigravity", @"com.sublimetext.4", @"com.sublimetext.3", @"com.barebones.bbedit", @"com.panic.Nova", @"com.macromates.TextMate"]];
     // Product metadata distinguishes IDE bundles from Toolbox and JCEF helpers.
     BOOL jetbrains = [identifier.lowercaseString hasPrefix:@"com.jetbrains."] &&
@@ -18,7 +20,8 @@ static NSDictionary *editor_info(NSURL *url, BOOL allowOther) {
     for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
         if ([app.bundleURL.URLByResolvingSymlinksInPath.path isEqualToString:path] && !app.terminated) [pids addObject:@(app.processIdentifier)];
     }
-    NSString *name = [bundle objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?: [bundle objectForInfoDictionaryKey:@"CFBundleName"] ?: url.lastPathComponent.stringByDeletingPathExtension;
+    NSString *name = [bundle objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?: [bundle objectForInfoDictionaryKey:@"CFBundleName"];
+    if (![name isKindOfClass:NSString.class] || !name.length) name = url.lastPathComponent.stringByDeletingPathExtension;
     if ([identifier isEqualToString:@"com.microsoft.VSCode"]) name = @"Visual Studio Code";
     return @{@"name":name, @"path":path, @"bundleID":identifier, @"pids":pids};
 }

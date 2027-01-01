@@ -77,7 +77,7 @@ func readSwitchBranch(ctx context.Context, path, name string) (switchBranchState
 
 func safeSwitchTree(ctx context.Context, path, head string) error {
 	records := &gitRecordCheck{reject: func(record string) bool { return strings.HasPrefix(record, "160000 ") }}
-	_, err := runCommandOutput(ctx, commandSlots, 30*time.Second, nil, records, "git", "-C", path, "ls-tree", "-r", "-z", head, "--")
+	_, err := runCommandOutput(ctx, commandSlots, 30*time.Second, nil, records, "git", "-C", path, "ls-tree", "-r", "-z", "--full-tree", head, "--")
 	if err != nil || len(records.pending) != 0 {
 		return errors.New("Could not inspect the destination files.")
 	}
@@ -218,8 +218,7 @@ func validateBranchSwitch(ctx context.Context, p *CheckoutPlan, checkRemote bool
 	}
 	if checkRemote && (p.CreateTarget || p.UpdateTarget) {
 		out, err := actionGit(ctx, p.path, "ls-remote", "--exit-code", "--heads", "--", p.remote, p.remoteRef)
-		fields := strings.Fields(string(out))
-		if err != nil || len(fields) != 2 || fields[0] != p.TargetHead || fields[1] != p.remoteRef {
+		if err != nil || listedRemoteHead(out, p.remoteRef) != p.TargetHead {
 			return errors.New("The destination remote changed or could not be verified. Review the switch again.")
 		}
 		if p.UpdateTarget {
@@ -262,6 +261,7 @@ func applyBranchSwitch(ctx context.Context, p *CheckoutPlan) error {
 		if _, err := actionGit(ctx, p.path, "update-ref", "--no-deref", "-m", "DevJay: fast-forward destination before switch", "refs/heads/"+p.Target, p.TargetHead, p.targetLocalHead); err != nil {
 			return errors.New("The destination changed during the switch. The checkout is detached; no local branch was overwritten. Finish manually.")
 		}
+		return reattachBranch(ctx, p, p.Target, p.TargetHead, "Could not switch branches safely. Local work was not discarded; inspect the checkout before retrying.")
 	}
 	args := append([]string(nil), base...)
 	if p.CreateTarget {

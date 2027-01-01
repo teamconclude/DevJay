@@ -5,6 +5,7 @@ import (
 	"maps"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -14,6 +15,7 @@ type folderMonitor struct {
 	due     time.Time
 	busy    bool
 	missing map[string]bool
+	stuck   sync.Map // Site IDs whose disk has not answered an earlier read.
 }
 
 type folderReading struct {
@@ -29,16 +31,15 @@ func (m *siteManager) pollFolders(now time.Time) {
 	m.folders.busy = true
 	sites, references := slices.Clone(m.config.Sites), maps.Clone(m.config.Folders)
 	go func() {
-		readings := make([]folderReading, 0, len(sites))
-		for _, site := range sites {
-			if m.app.Context().Err() != nil {
-				return
-			}
+		readings := readFolders(m.app.Context(), &m.folders.stuck, folderReadLimit, sites, func(site Site) folderReading {
 			path, reference := resolveFolder(site, references[site.ID])
 			if reference.Bookmark == "" && folderIdentity(site.Path) == "" {
 				path = ""
 			}
-			readings = append(readings, folderReading{site, references[site.ID], reference, path})
+			return folderReading{site, references[site.ID], reference, path}
+		})
+		if m.app.Context().Err() != nil {
+			return
 		}
 		m.send(func() {
 			m.folders.busy = false

@@ -547,6 +547,9 @@ static void devjay_position_context_window(NSWindow *window, NSWindow *parent, d
     BOOL centerOnScreen = targetScreen && (!parent ||
         ![screen.deviceDescription[@"NSScreenNumber"] isEqual:targetScreen.deviceDescription[@"NSScreenNumber"]]);
     if (centerOnScreen) screen = targetScreen;
+    // Displays can be absent briefly, such as during wake. Fitting a window to
+    // nothing would collapse it to an invisible size.
+    if (!screen || NSIsEmptyRect(screen.visibleFrame)) return;
     NSRect area = screen.visibleFrame, frame = window.frame;
     if (cardParent && !centerOnScreen) {
         DPRect placed = dp_card_popup((DPRect){frame.origin.x,frame.origin.y,frame.size.width,frame.size.height},
@@ -745,7 +748,7 @@ void devjay_restore_viewer_size(void *pointer, int review) {
 
 void devjay_show_message(void *parentPointer, double x, double y, double width, double height, const char *title, const char *message) {
     DevJayMessageDialog *dialog = [[DevJayMessageDialog alloc]
-        initWithTitle:[NSString stringWithUTF8String:title] message:[NSString stringWithUTF8String:message]];
+        initWithTitle:[NSString stringWithUTF8String:title] ?: @"DevJay" message:[NSString stringWithUTF8String:message] ?: @""];
     devjay_show_context_window(dialog.window, (NSWindow *)parentPointer, x, y, width, height, YES);
 }
 

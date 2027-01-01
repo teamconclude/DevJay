@@ -37,7 +37,7 @@ function viewer(storage=new Map(),failure=false) {
     dispatchEvent(event){event.target??=this;event.currentTarget=this;for(const listener of listeners[event.type]||[])listener(event);return !event.defaultPrevented;}};
   html.append(body);body.append(root);
   const frames=new Map();let frameID=0,closed=0;
-  const context=vm.createContext({document,TextEncoder,requestAnimationFrame:fn=>{frames.set(++frameID,fn);return frameID;},cancelAnimationFrame:id=>frames.delete(id),localStorage:{getItem:key=>storage.get(key)||null,setItem:(key,value)=>{if(failure)throw new Error('quota');storage.set(key,value);}}});
+  const context=vm.createContext({document,TextEncoder,requestAnimationFrame:fn=>{frames.set(++frameID,fn);return frameID;},cancelAnimationFrame:id=>frames.delete(id),localStorage:{getItem:key=>storage.get(key)||null,setItem:(key,value)=>{if(failure)throw new Error('quota');storage.set(key,value);},removeItem:key=>storage.delete(key)}});
   vm.runInContext(source.replace(/^export /gm,''),context);
   const frame=new Element('section');frame.className='branch-review';const footer=new Element('footer');footer.className='br-footer';const card=new Element('article');card.className='br-file-card';root.append(frame);frame.append(card,footer);
   const requests=[],api=context.createPRReview(root,data=>{requests.push(JSON.parse(JSON.stringify(data)));return true;},()=>closed++);
@@ -145,4 +145,60 @@ test('a local-only selection uses a labeled reference without sending source or 
  text.value='Check this before pushing';text.oninput();button(v,'Add to review summary').click();
  assert.equal(field(v,'Review summary (Markdown supported)').value,'new.go:2 (working copy, local line numbers)\n\nCheck this before pushing');
  button(v,'Submit review to GitHub').click();assert.equal(v.requests.at(-1).prSubmission.reviewID,0);
+});
+
+test('review: switching to a checkout without PRs detaches the previous session', () => {
+  const v = viewer();
+  open(v);
+  v.api.sync({...state(), branch:'other', reviewPRs:[]});
+  const submit = v.root.querySelectorAll('button').find(b => b.attrs['aria-label'] === 'Submit review to GitHub');
+  if (!submit || submit.disabled) return;
+  finish(v);
+  const summary = field(v, 'Review summary (Markdown supported)');
+  summary.value = 'new branch summary';
+  summary.oninput();
+  submit.click();
+  assert.equal(v.requests.some(r => r.operation === 'pr-review-submit'), false);
+});
+
+test('review: opening an inline comment keeps file contents out of storage', () => {
+  const v = viewer();
+  open(v);
+  v.gutter('RIGHT', 2);
+  const source = JSON.stringify('before\nnew\nafter\n');
+  assert.equal([...v.storage.values()].some(s => s.includes(source)), false);
+});
+
+test('review: drafts are isolated by viewer account', () => {
+  const v = viewer();
+  open(v);
+  const summary = field(v,'Review summary (Markdown supported)');
+  summary.value = 'first account summary';
+  summary.oninput();
+  const w = viewer(v.storage);
+  open(w, fixture({viewer:'second'}));
+  assert.equal(field(w,'Review summary (Markdown supported)').value, '');
+});
+
+test('a PR list change during a file edit loads once the edit ends',()=>{
+ const v=viewer();open(v);const loads=()=>v.requests.filter(r=>r.operation==='pr-review-load').length;
+ const next={...state(),reviewPRs:[{number:12},{number:13}]};
+ v.api.sync({...next,reviewEditing:true});assert.equal(loads(),1);
+ v.api.sync(next);assert.equal(loads(),2);
+});
+
+test('drafts from earlier versions lose their stored source and move to the signed-in account',()=>{
+ const storage=new Map(),source='before\nnew\nafter\n',key=`${'a'.repeat(40)}:${'b'.repeat(40)}`,old='devjay-pr-review:team/project#12';
+ const local={path:'new.go',side:'RIGHT',line:2,text:source};
+ storage.set(old,JSON.stringify({[key]:{requestID:'r',body:'kept',event:'COMMENT',comments:[{id:'c',path:'new.go',side:'RIGHT',line:2,body:'inline',local}],composer:null,locations:{},revision:'1'}}));
+ const v=viewer(storage);open(v);
+ const summary=field(v,'Review summary (Markdown supported)');assert.equal(summary.value,'kept');
+ const gutter=v.gutter('RIGHT',2,{});button(v,'Cancel inline comment').click();v.api.afterRender();
+ assert.ok(gutter);assert.match(v.root.querySelector('.pr-inline-draft').textContent,/inline/);
+ assert.equal(storage.has(old)&&storage.get(old)!==undefined&&storage.get(old)!=='',false);
+ assert.ok([...storage.values()].every(value=>!value.includes('before\\nnew')));
+});
+
+test('the GitHub link asks DevJay to open the browser',()=>{
+ const v=viewer();open(v);button(v,'Open PR on GitHub').click();assert.equal(v.requests.at(-1).operation,'pr-review-open');
 });

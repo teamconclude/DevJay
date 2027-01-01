@@ -69,8 +69,5 @@ func replaceCheckout(ctx context.Context, p *CheckoutPlan) error {
 	if _, err := actionGit(ctx, p.path, "update-ref", "-m", "DevJay: replace from checked remote", "refs/heads/"+p.Branch, p.TargetHead, p.Head); err != nil {
 		return errors.New("The branch changed during replacement. The checkout is detached; original commits remain in the recovery reference. Finish manually.")
 	}
-	if _, err := actionGit(ctx, p.path, "switch", "--no-guess", "--no-overwrite-ignore", "--no-recurse-submodules", "--", p.Branch); err != nil {
-		return errors.New("The branch was replaced, but could not be reattached. The checkout is detached; switch to the branch manually. Original commits remain in the recovery reference.")
-	}
-	return nil
+	return reattachBranch(ctx, p, p.Branch, p.TargetHead, "The branch was replaced, but could not be reattached. The checkout is detached; switch to the branch manually. Original commits remain in the recovery reference.")
 }

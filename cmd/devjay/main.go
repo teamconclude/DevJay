@@ -7,6 +7,7 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
 	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
@@ -52,6 +53,8 @@ func main() {
 		// even while the nonactivating strip panel remains visible. Keep global
 		// shortcuts alive when every window is hidden; explicit Quit and the
 		// strip close hook below still handle intentional shutdown.
+		// Production builds discard Wails messages by default. Keep problems visible.
+		Logger:     slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),
 		Mac:        application.MacOptions{ApplicationShouldTerminateAfterLastWindowClosed: false},
 		ShouldQuit: func() bool { return manager == nil || manager.shouldQuit() },
 		SingleInstance: &application.SingleInstanceOptions{

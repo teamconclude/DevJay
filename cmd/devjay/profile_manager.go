@@ -15,6 +15,7 @@ type profileMonitor struct {
 	due               time.Time
 	displays          DisplayConfiguration
 	unknown, prompted string
+	activated         string // Display signature that native layouts are loaded for.
 	targets           []string
 	message           string
 }
@@ -68,7 +69,7 @@ func (m *siteManager) initProfiles() {
 	p := m.config.Profiles[profileIndex(m.config, m.config.ActiveProfile)]
 	signature := m.profiles.displays.Signature
 	known := slices.Contains(p.Displays, signature)
-	activateNativeProfile(p.ID, signature, migrate)
+	m.activateProfileLayouts(p.ID, signature, migrate)
 	pauseProfileLayouts(!known)
 	m.profiles.due = time.Now().Add(2 * time.Second)
 }
@@ -92,9 +93,17 @@ func (m *siteManager) pollProfiles(now time.Time) {
 	current := m.config.Profiles[profileIndex(m.config, m.config.ActiveProfile)]
 	if slices.Contains(current.Displays, displays.Signature) {
 		m.profiles.prompted = ""
-		if m.profiles.unknown != "" {
+		switch {
+		case m.profiles.unknown != "":
 			m.switchProfile(current.ID, false)
-		} else {
+		case m.profiles.activated != displays.Signature:
+			// One Profile may cover several display setups, each with its own
+			// saved positions. Load the ones for these displays; until then the
+			// native side refuses to save any position.
+			m.activateProfileLayouts(current.ID, displays.Signature, false)
+			m.restoreProfileLayouts()
+			m.broadcast()
+		default:
 			pauseProfileLayouts(false)
 		}
 		return
@@ -161,7 +170,7 @@ func (m *siteManager) switchProfile(id string, bind bool) {
 	for viewerID := range m.viewers {
 		m.closeViewer(viewerID)
 	}
-	activateNativeProfile(id, displays.Signature, false)
+	m.activateProfileLayouts(id, displays.Signature, false)
 	m.config = c
 	m.profiles.targets = nil
 	m.profiles.displays = displays
@@ -169,21 +178,32 @@ func (m *siteManager) switchProfile(id string, bind bool) {
 	m.syncProfileSites()
 	m.strip.SetFrameless(c.decoration() != "normal")
 	m.strip.SetTitle("DevJay")
+	for _, r := range m.runtime {
+		r.Window.SetFrameless(c.decoration() != "normal")
+		r.Window.SetTitle("DevJay Site · " + filepath.Base(r.Site.Path))
+	}
+	m.restoreProfileLayouts()
+	m.applyProfileViewSettings()
+	m.refreshSettingsEditor()
+	m.developmentApps.markDiscoveryDirty()
+	m.broadcast()
+}
+
+func (m *siteManager) activateProfileLayouts(id, signature string, migrate bool) {
+	activateNativeProfile(id, signature, migrate)
+	m.profiles.activated = signature
+}
+
+func (m *siteManager) restoreProfileLayouts() {
 	if m.stripReady {
 		restoreWindowLayout(m.strip, "strip")
 	}
 	for siteID, r := range m.runtime {
-		r.Window.SetFrameless(c.decoration() != "normal")
-		r.Window.SetTitle("DevJay Site · " + filepath.Base(r.Site.Path))
 		if r.Ready {
 			m.prepareSitePlacement(siteID)
 			restoreWindowLayout(r.Window, "site-"+siteID)
 		}
 	}
-	m.applyProfileViewSettings()
-	m.refreshSettingsEditor()
-	m.developmentApps.markDiscoveryDirty()
-	m.broadcast()
 }
 
 func (m *siteManager) needsSitePlacement(id string) bool {

@@ -50,12 +50,7 @@ func matchDevelopmentAgents(targets map[string]developmentAppTarget, windows dev
 		if value, ok := resolved[path]; ok {
 			return value
 		}
-		value := ""
-		if filepath.IsAbs(path) {
-			if real, err := filepath.EvalSymlinks(path); err == nil {
-				value = filepath.Clean(real)
-			}
-		}
+		value := agentFolders.canonical(path)
 		resolved[path] = value
 		return value
 	}

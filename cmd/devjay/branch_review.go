@@ -32,6 +32,8 @@ type BranchReview struct {
 	Selected            *BranchReviewFile `json:"selected,omitempty"`
 	Note                string            `json:"note,omitempty"`
 	rootInfo            os.FileInfo
+	autoBase            bool   // DevJay chose the base and may choose again; the user did not.
+	headRef             string // Full name of the checked-out branch; empty when detached.
 }
 type BranchReviewFile struct {
 	Path     string             `json:"path"`
@@ -63,7 +65,13 @@ func loadBranchReview(ctx context.Context, v *GitView, baseRef string, ignoreWhi
 	if v.Review != nil && v.Review.Selected != nil {
 		selectedPath = v.Review.Selected.Path
 	}
-	v.Review = &BranchReview{BaseRef: baseRef, IgnoreWhitespace: ignoreWhitespace, Refs: []string{}}
+	// Follow a new branch or PR base until the user picks a base themselves.
+	// Views send the displayed base back, which does not make it their choice.
+	autoBase := baseRef == "" || (v.Review != nil && v.Review.autoBase && v.Review.BaseRef == baseRef)
+	if autoBase {
+		baseRef = ""
+	}
+	v.Review = &BranchReview{autoBase: autoBase, BaseRef: baseRef, IgnoreWhitespace: ignoreWhitespace, Refs: []string{}}
 	v.Files, v.File, v.Diff, v.DiffNote = []ViewFile{}, -1, "", ""
 	v.Commits, v.Counts, v.FilesLimited = []ViewCommit{}, nil, false
 	v.AllChanges, v.BranchOnly = false, false
@@ -81,6 +89,9 @@ func loadBranchReview(ctx context.Context, v *GitView, baseRef string, ignoreWhi
 		return errors.New("Could not read the checkout. Try Refresh.")
 	}
 	v.Head, v.Branch, v.Tracking = meta.OID, status.Branch, status.Tracking
+	if meta.Branch != "(detached)" {
+		v.Review.headRef = "refs/heads/" + meta.Branch
+	}
 	v.Captured = time.Now().Format(time.RFC3339Nano)
 	refs, err := viewerGit(ctx, v.root, "for-each-ref", "--format=%(refname:short)%00%(refname)", "refs/heads/", "refs/remotes/")
 	if err != nil {
@@ -103,6 +114,10 @@ func loadBranchReview(ctx context.Context, v *GitView, baseRef string, ignoreWhi
 			candidates = append([]string{status.Base.Tracking}, candidates...)
 		}
 		candidates = append(candidates, "origin/main", "origin/master", "origin/develop", "main", "master", "develop")
+		if meta.prBase.branch != "" {
+			// Another branch would show unrelated changes as if they were correct.
+			candidates = []string{strings.TrimPrefix(meta.BaseRef, "refs/remotes/")}
+		}
 		for _, candidate := range candidates {
 			if candidate == "" {
 				continue
@@ -124,6 +139,9 @@ func loadBranchReview(ctx context.Context, v *GitView, baseRef string, ignoreWhi
 		}
 	}
 	v.Review.BaseRef = baseRef
+	if baseRef == "" && meta.prBase.branch != "" {
+		return errors.New("This branch's pull request merges into " + meta.prBase.branch + ", which has not been fetched yet. Refresh the Site, or choose another base.")
+	}
 	if baseRef == "" {
 		return errors.New("Choose a base branch to find this branch’s fork point.")
 	}
@@ -139,7 +157,7 @@ func loadBranchReview(ctx context.Context, v *GitView, baseRef string, ignoreWhi
 		return errors.New("No unique fork point is available for these branches.")
 	}
 	v.Review.Base = strings.TrimSpace(string(bases))
-	args := []string{"diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "--find-renames", v.Review.Base, "--"}
+	args := []string{"diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--name-status", "-z", "--find-renames", v.Review.Base, "--"}
 	out, err := viewerGit(ctx, v.root, args...)
 	if err != nil {
 		return errors.New("Could not list branch changes. Try Refresh.")
@@ -164,7 +182,7 @@ func loadBranchReview(ctx context.Context, v *GitView, baseRef string, ignoreWhi
 	}
 	sort.Slice(v.Files, func(i, j int) bool { return v.Files[i].Path < v.Files[j].Path })
 	limitViewFiles(v)
-	statsArgs := []string{"diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z", "--find-renames"}
+	statsArgs := []string{"diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--numstat", "-z", "--find-renames"}
 	if ignoreWhitespace {
 		statsArgs = append(statsArgs, "--ignore-all-space")
 	}
@@ -207,12 +225,13 @@ func branchReviewIdentity(ctx context.Context, v *GitView) error {
 	if err != nil || strings.TrimSpace(string(head)) != v.Head {
 		return errors.New("The branch changed. Refresh before continuing.")
 	}
-	branchOutput, _ := viewerGit(ctx, v.root, "symbolic-ref", "--quiet", "--short", "HEAD")
-	branch := strings.TrimSpace(string(branchOutput))
-	if branch == "" {
-		branch = "(detached)"
+	// Compare full names: the short form of a branch gains a "heads/" prefix when
+	// a tag has the same name. A detached checkout has no symbolic HEAD.
+	branchOutput, err := viewerGit(ctx, v.root, "symbolic-ref", "--quiet", "HEAD")
+	if err != nil && !exitedWith(err, 1) {
+		return errors.New("Could not verify the checked-out branch. Try Refresh.")
 	}
-	if branch != v.Branch {
+	if strings.TrimSpace(string(branchOutput)) != v.Review.headRef {
 		return errors.New("The checked-out branch changed. Refresh before continuing.")
 	}
 	return nil
@@ -323,7 +342,10 @@ func branchReviewParseHunks(diff string) []BranchReviewHunk {
 	return hunks
 }
 
-func branchReviewTextDiff(ctx context.Context, root string, old, new []byte, ignoreWhitespace bool) (string, error) {
+// The comparison runs inside the temporary folder, never in the repository.
+// Git would otherwise apply the branch's own .gitattributes to these two file
+// names, and an "ident" or filter rule could hide a change or move its lines.
+func branchReviewTextDiff(ctx context.Context, old, new []byte, ignoreWhitespace bool) (string, error) {
 	dir, err := os.MkdirTemp("", "devjay-review-")
 	if err != nil {
 		return "", err
@@ -336,12 +358,12 @@ func branchReviewTextDiff(ctx context.Context, root string, old, new []byte, ign
 	if err = os.WriteFile(right, new, 0600); err != nil {
 		return "", err
 	}
-	args := []string{"diff", "--no-index", "--no-ext-diff", "--no-textconv", "--text", "--no-color", "--unified=0", "--diff-algorithm=histogram"}
+	args := []string{"diff", "--no-index", "--no-ext-diff", "--no-textconv", "--text", "--no-color", "--unified=0", "--inter-hunk-context=0", "--diff-algorithm=histogram"}
 	if ignoreWhitespace {
 		args = append(args, "--ignore-all-space")
 	}
 	args = append(args, "--", left, right)
-	out, err := viewerGit(ctx, root, args...)
+	out, err := viewerGit(ctx, dir, args...)
 	if err != nil && !exitedWith(err, 1) {
 		return "", errors.New("Could not compare the captured file contents.")
 	}
@@ -411,7 +433,7 @@ func selectBranchReviewFile(ctx context.Context, v *GitView, index int) (resultE
 	if selected.Editable {
 		selected.Token = branchReviewToken(v, file.Path, current, info.Mode())
 	}
-	diff, err := branchReviewTextDiff(ctx, v.root, old, current, review.IgnoreWhitespace)
+	diff, err := branchReviewTextDiff(ctx, old, current, review.IgnoreWhitespace)
 	if err != nil {
 		return err
 	}

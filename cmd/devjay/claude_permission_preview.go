@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 // Presentation only: never rewrite the tool input or generate a command from
@@ -62,8 +64,13 @@ func makeClaudePermissionPreview(tool, input string) *claudePermissionPreview {
 		if len(fields) == 0 {
 			return
 		}
-		data, _ := json.MarshalIndent(fields, "", "  ")
-		appendSection(label, "code", string(data))
+		// Show the original characters, not HTML-safe escapes such as \u003c.
+		var data bytes.Buffer
+		encoder := json.NewEncoder(&data)
+		encoder.SetEscapeHTML(false)
+		encoder.SetIndent("", "  ")
+		encoder.Encode(fields)
+		appendSection(label, "code", strings.TrimSuffix(data.String(), "\n"))
 	}
 	if description, ok := takeString(fields, "description"); ok {
 		preview.Description = safePermissionText(description)

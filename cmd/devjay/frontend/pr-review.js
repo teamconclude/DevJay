@@ -5,6 +5,20 @@ export function createPRReview(root, request) {
   const button = (text, label, action, cls = '') => { const n = el('button', cls, text); n.type = 'button'; n.setAttribute('aria-label', label); n.onclick = action; return n; };
   const input = (tag, label, cls) => { const n = el(tag, cls); n.setAttribute('aria-label', label); return n; };
   const uuid = () => globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
+  // Identifies the version of a file without keeping its contents in storage.
+  const digests = new Map();
+  const digest = text => {
+    let value = digests.get(text);
+    if (value === undefined) {
+      let a = 0xdeadbeef, b = 0x41c6ce57;
+      for (let i = 0; i < text.length; i++) { const c = text.charCodeAt(i); a = Math.imul(a ^ c, 2654435761); b = Math.imul(b ^ c, 1597334677); }
+      value = `${text.length}-${(a >>> 0).toString(36)}-${(b >>> 0).toString(36)}`;
+      if (digests.size > 7) digests.delete(digests.keys().next().value);
+      digests.set(text, value);
+    }
+    return value;
+  };
+  const sameSource = (node, local) => !!local && node.dataset.prPath === local.path && node.dataset.prSide === local.side && Number(node.dataset.prLine) === local.line && digest(node.prSource || '') === local.digest;
   let pendingReview = null;
   let view = null, loadID = 0, snapshot = null, loading = false, busy = false, identity = '', loadFailed = false;
   let draft = null, storageKey = '', revisionKey = '', storedRevision = '', conflict = false, storageError = '', error = '', success = '', draftGuard = false;
@@ -36,7 +50,7 @@ export function createPRReview(root, request) {
   const retrySubmission = button('Retry submission', 'Retry review submission after checking GitHub', () => submit(true));
   const sharedReload = button('Reload saved draft', 'Reload draft changed in another window', () => { restoreDraft(); renderDrafts(); updateControls(); }); sharedReload.hidden = true;
   const reload = button('Refresh PR details', 'Refresh PR comment details', () => load());
-  const github = el('a', '', 'Open PR on GitHub'); github.target = '_blank'; github.rel = 'noreferrer';
+  const github = button('Open PR on GitHub', 'Open PR on GitHub', () => { if (snapshot) requestPR('pr-review-open').catch(() => {}); });
   const earlier = el('details', 'pr-earlier'); earlier.hidden = true;
   const commentRecovery = el('div', 'pr-comment-recovery');
   const checkComment = button('Check comment status', 'Check pending comment status', () => sendComment(true));
@@ -47,6 +61,16 @@ export function createPRReview(root, request) {
   panel.append(heading, account, draftList, commentRecovery, summaryLabel, action, publish, retryLabel, retrySubmission, sharedReload, earlier, el('hr'), reload, github);
   (frame.querySelector('.br-body') || frame).append(panel);
   function readStore() { try { return JSON.parse(localStorage.getItem(storageKey) || '{}'); } catch { return {}; } }
+  // Drafts belong to the signed-in GitHub account. Earlier versions did not
+  // record it; such drafts go to the first account that opens the PR again.
+  function accountStorageKey() {
+    const pr = `${snapshot.repo}#${snapshot.number}`, previous = `devjay-pr-review:${pr}`, key = `devjay-pr-review:${(snapshot.viewer || '').toLowerCase()}@${pr}`;
+    try {
+      const saved = localStorage.getItem(previous);
+      if (saved && !localStorage.getItem(key)) { localStorage.setItem(key, saved); localStorage.removeItem(previous); }
+    } catch { /* The draft is then kept under its previous name. */ }
+    return key;
+  }
   function guardDraft(value) {
     if (!snapshot || value === draftGuard) return;
     draftGuard = value;
@@ -60,11 +84,15 @@ export function createPRReview(root, request) {
       conflict = true; guardDraft(true); error = 'This draft changed in another window. Copy any unsaved text, then reload the saved draft before submitting.'; updateNotice(); updateControls(); return false;
     }
     draft.revision = uuid();
-    try { store[revisionKey] = draft; localStorage.setItem(storageKey, JSON.stringify(store)); storedRevision = draft.revision; storageError = ''; guardDraft(false); return true; }
+    // Older versions also stored the whole source file of each comment.
+    try { store[revisionKey] = draft; localStorage.setItem(storageKey, JSON.stringify(store, (key, value) => key === 'text' ? undefined : value)); storedRevision = draft.revision; storageError = ''; guardDraft(false); return true; }
     catch { guardDraft(true); storageError = 'This draft could not be saved on this Mac. Copy your text, then reload the saved draft to discard unsaved text before closing.'; updateNotice(); return false; }
   }
   function restoreDraft() {
     const store = readStore(), saved = store[revisionKey];
+    for (const local of [saved?.composer?.local, ...Object.values(saved?.locations || {}), ...(Array.isArray(saved?.comments) ? saved.comments.map(c => c.local) : [])]) {
+      if (typeof local?.text === 'string') { local.digest = digest(local.text); delete local.text; }
+    }
     draft = saved && typeof saved.body === 'string' && Array.isArray(saved.comments) ? saved : emptyDraft();
     storedRevision = saved?.revision || ''; conflict = false; storageError = ''; error = ''; guardDraft(false);
     if (!draft.body && pendingReview?.body) draft.body = pendingReview.body;
@@ -88,13 +116,22 @@ export function createPRReview(root, request) {
     loading = true; loadFailed = false; error = ''; loadID++; snapshot = null; pendingReview = null; draft = null; hideComposer(); renderDrafts();
     requestPR('pr-review-load', {prNumber:Number(choosePR.value)}).catch(() => { loading = false; loadFailed = true; error = 'Could not load PR details. Use Refresh PR details to retry.'; updateControls(); });
   }
+  // The checkout moved to a branch without this PR. Its draft stays stored.
+  function detach() {
+    if (draft) persist();
+    if (storageError) return false;
+    loadID++; snapshot = null; pendingReview = null; draft = null; loading = false; loadFailed = false; error = ''; success = '';
+    pendingClick = null; rangeStart = null; panel.hidden = true; hideComposer(); renderDrafts();
+    return true;
+  }
   function sync(next) {
     view = next;
     const links = next.reviewPRs || [], key = JSON.stringify([next.path, next.branch, links.map(p=>p.number)]);
     controls.hidden = !links.length && !draft;
-    if (key !== identity && !busy && !draft?.pending && !draft?.commentWrite && !draftGuard) {
+    if (key !== identity && !busy && !draft?.pending && !draft?.commentWrite && !draftGuard && !next.reviewEditing && !next.reviewSaving && (links.length || detach())) {
       identity = key; choosePR.replaceChildren(...links.map(pr => { const option = el('option', '', `PR #${pr.number}`); option.value = String(pr.number); return option; }));
       choosePR.value = String(links[0]?.number || ''); choosePR.hidden = links.length < 2;
+      controls.hidden = !links.length;
       if (links.length) load();
     }
     frame.classList.toggle('br-pr-comments', !!links.length); updateControls();
@@ -118,7 +155,7 @@ export function createPRReview(root, request) {
     sharedReload.hidden = !conflict && !storageError;
     for (const option of action.children) option.disabled = option.value !== 'COMMENT' && snapshot?.author?.toLowerCase() === snapshot?.viewer?.toLowerCase();
     account.textContent = snapshot ? `PR #${snapshot.number} · ${snapshot.viewer} · ${pendingReview ? 'Pending review on GitHub' : 'Your first comment starts a review'}. Comments stay private until submission.` : loading ? 'Loading PR details…' : 'PR details are unavailable. Refresh to try again.';
-    if (snapshot) github.href = snapshot.url;
+    github.disabled = !snapshot;
     updateNotice();
   }
   function decorateGutter(node, info) {
@@ -141,7 +178,7 @@ export function createPRReview(root, request) {
   }
   function attachComposer() {
     if (!target || composer.hidden) return;
-    const gutter = [...frame.querySelectorAll('.br-comment-gutter')].find(n => n.dataset.prPath === target.path && n.dataset.prSide === target.side && Number(n.dataset.prLine) === target.line && n.prSource === target.text);
+    const gutter = [...frame.querySelectorAll('.br-comment-gutter')].find(n => sameSource(n, target));
     if (!gutter) { if (!panel.contains(composer)) composer.remove(); return; }
     let row = gutter; while (row && !row.classList.contains('br-row')) row = row.parentNode;
     if (row?.parentNode) row.parentNode.insertBefore(composer, row.nextSibling);
@@ -152,12 +189,13 @@ export function createPRReview(root, request) {
     if (!inline.length) return;
     const gutters = [...frame.querySelectorAll('.br-comment-gutter')];
     for (const c of inline) {
-      let row = gutters.find(n => n.dataset.prPath === c.local.path && n.dataset.prSide === c.local.side && Number(n.dataset.prLine) === c.local.line && n.prSource === c.local.text);
+      let row = gutters.find(n => sameSource(n, c.local));
       while (row && !row.classList.contains('br-row')) row = row.parentNode;
       if (row?.parentNode) { const node = draftCard(c); node.classList.add('pr-inline-draft'); row.parentNode.insertBefore(node, row.nextSibling); }
     }
   }
-  function openInline(info, id = '', body = '', knownLocation = null) {
+  function openInline(source, id = '', body = '', knownLocation = null) {
+    const info = {...source}; info.digest ||= typeof info.text === 'string' ? digest(info.text) : '';
     target = info; pendingClick = {info, id, body, knownLocation};
     fillHeader(location, {path:info.path,side:info.side,line:info.line,start_line:info.startLine});
     comment.value = body; composer.hidden = false; saveComment.textContent = id ? 'Save comment' : 'Add review comment';
@@ -168,10 +206,13 @@ export function createPRReview(root, request) {
   function beginAnchor() {
     if (!pendingClick || !draft || !snapshot) return;
     const {info,id,body,knownLocation} = pendingClick; pendingClick = null;
-    draft.composer = {local:info, id, body, location:knownLocation}; persist();
+    const {text:original, ...local} = info;
+    draft.composer = {local, id, body, location:knownLocation}; persist();
     if (knownLocation) { anchorPending = false; describeLocation(knownLocation); updateControls(); return; }
+    const text = original ?? [...frame.querySelectorAll('.br-comment-gutter')].find(n => sameSource(n, info))?.prSource;
+    if (typeof text !== 'string') { composerStatus.textContent = 'This file changed since the comment was started. Copy your text, cancel, and select the line again.'; updateControls(); return; }
     anchorPending = true; const idRequest = ++anchorID;
-    requestPR('pr-review-anchor', {token:snapshot.token, prAnchor:{id:idRequest, path:info.path, side:info.side, line:info.line, startLine:info.startLine || 0, text:info.text}}).catch(() => { if (anchorID !== idRequest) return; anchorPending = false; composerStatus.textContent = 'Could not check this line. Cancel and try again.'; updateControls(); });
+    requestPR('pr-review-anchor', {token:snapshot.token, prAnchor:{id:idRequest, path:info.path, side:info.side, line:info.line, startLine:info.startLine || 0, text}}).catch(() => { if (anchorID !== idRequest) return; anchorPending = false; composerStatus.textContent = 'Could not check this line. Cancel and try again.'; updateControls(); });
   }
   function hideComposer() { composer.hidden = true; composer.remove(); target = null; comment.value = ''; anchorPending = false; }
   function describeLocation(location) {
@@ -288,7 +329,7 @@ export function createPRReview(root, request) {
     const previousPending = pendingReview;
     if ('pending' in state) pendingReview=state.pending; else if(state.snapshot)pendingReview=state.snapshot.pending||null;
     if (state.snapshot && state.snapshot.token !== snapshot?.token) {
-      snapshot=state.snapshot;storageKey=`devjay-pr-review:${snapshot.repo}#${snapshot.number}`;revisionKey=`${snapshot.head}:${snapshot.base}`;
+      snapshot=state.snapshot;storageKey=accountStorageKey();revisionKey=`${snapshot.head}:${snapshot.base}`;
       const queued=pendingClick;restoreDraft();
       if (queued && !draft.composer?.body) openInline(queued.info,queued.id,queued.body,queued.knownLocation);
       renderDrafts(); if(pendingReview?.comments?.length || draft?.commentWrite)panel.hidden=false;

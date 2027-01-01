@@ -48,7 +48,7 @@ func TestPendingChecksRefreshUsesOneQueryAndPreservesRemoteAndReviews(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Count(string(data), "\n") != 1 || !strings.Contains(string(data), "pr list --repo team/project --head feature") || !strings.Contains(string(data), "statusCheckRollup,mergeable") || strings.Contains(string(data), "api ") {
+	if strings.Count(string(data), "\n") != 1 || !strings.Contains(string(data), "pr list --repo github.com/team/project --head feature") || !strings.Contains(string(data), "statusCheckRollup,mergeable") || strings.Contains(string(data), "api ") {
 		t.Fatalf("pending checks made unrelated requests: %s", data)
 	}
 	mergeable = "UNKNOWN"

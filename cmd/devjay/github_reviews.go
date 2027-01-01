@@ -290,11 +290,15 @@ func decodeReviewChanges(data []byte, pr pullRequest) (pullRequest, error) {
 	}
 }
 
+// Anyone can comment on a public repository's PR. A report from someone without
+// access could replace the real one and hide its findings, so leave those out.
+const trustedReviewPosts = `map(select((.author_association | IN("OWNER","MEMBER","COLLABORATOR")) or .user.type == "Bot"))`
+
 func fetchReviewFindings(ctx context.Context, repo string, pr pullRequest) *ReviewFindings {
 	var posts []reviewPost
 	endpoints := []struct{ path, fields string }{
-		{fmt.Sprintf("repos/%s/pulls/%d/reviews?per_page=100", repo, pr.Number), "map({body,state,submitted_at,html_url,commit_id})"},
-		{fmt.Sprintf("repos/%s/issues/%d/comments?per_page=100", repo, pr.Number), "map({body,created_at,html_url})"},
+		{fmt.Sprintf("repos/%s/pulls/%d/reviews?per_page=100", repo, pr.Number), trustedReviewPosts + " | map({body,state,submitted_at,html_url,commit_id})"},
+		{fmt.Sprintf("repos/%s/issues/%d/comments?per_page=100", repo, pr.Number), trustedReviewPosts + " | map({body,created_at,html_url})"},
 	}
 	for _, endpoint := range endpoints {
 		out, err := runCommand(ctx, 15*time.Second, "gh", "api", "--paginate", endpoint.path, "--jq", endpoint.fields)

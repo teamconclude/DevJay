@@ -124,7 +124,7 @@ func TestUpdateHelperWaitsAndPreservesOldAppOnFailure(t *testing.T) {
 			stage := filepath.Join(root, "stage")
 			newBundle := filepath.Join(stage, "unpacked/DevJay.app")
 			signedUpdateFixture(t, newBundle)
-			if err := verifyUpdateBundle(context.Background(), newBundle, "0.8.1"); err != nil {
+			if err := verifyUpdateBundle(context.Background(), newBundle, "0.8.1", ""); err != nil {
 				t.Fatal(err)
 			}
 			bin := filepath.Join(root, "bin")
@@ -168,7 +168,7 @@ func TestUpdateHelperWaitsAndPreservesOldAppOnFailure(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%v: %s", err, output.String())
 				}
-				if err := verifyUpdateBundle(context.Background(), bundle, "0.8.1"); err != nil {
+				if err := verifyUpdateBundle(context.Background(), bundle, "0.8.1", ""); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -209,15 +209,46 @@ func TestUpdateDownloadsVerifiedBundleWithoutReplacingRunningApp(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(bundle, "original")); err != nil {
 		t.Fatal("running app changed")
 	}
-	if err := verifyUpdateBundle(context.Background(), filepath.Join(dir, "unpacked/DevJay.app"), "0.8.1"); err != nil {
+	if err := verifyUpdateBundle(context.Background(), filepath.Join(dir, "unpacked/DevJay.app"), "0.8.1", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyUpdateBundle(context.Background(), filepath.Join(dir, "unpacked/DevJay.app"), "0.8.2"); err == nil {
+	if err := verifyUpdateBundle(context.Background(), filepath.Join(dir, "unpacked/DevJay.app"), "0.8.2", ""); err == nil {
 		t.Fatal("wrong version accepted")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := u.download(ctx, r, func(int) {}); err == nil {
 		t.Fatal("cancelled download accepted")
+	}
+}
+
+func TestSignedInstallationRejectsOtherPublishers(t *testing.T) {
+	ctx := context.Background()
+	app := filepath.Join(t.TempDir(), "DevJay.app")
+	signedUpdateFixture(t, app) // Ad hoc, which anyone can produce.
+	if team, err := signingTeam(ctx, app); err != nil || team != "" {
+		t.Fatalf("ad-hoc app reported publisher %q: %v", team, err)
+	}
+	if err := verifyUpdateBundle(ctx, app, "0.8.1", "ABCDE12345"); err == nil || !strings.Contains(err.Error(), "publisher") {
+		t.Fatalf("accepted another signer: %v", err)
+	}
+	// The requirement must parse: a malformed one would reject the real publisher.
+	if out, err := exec.Command("/usr/bin/csreq", "-r", teamRequirement("ABCDE12345"), "-t").CombinedOutput(); err != nil {
+		t.Fatalf("invalid requirement: %s", out)
+	}
+	stage := filepath.Join(t.TempDir(), "stage")
+	signedUpdateFixture(t, filepath.Join(stage, "unpacked/DevJay.app"))
+	installed := filepath.Join(t.TempDir(), "DevJay.app")
+	os.Mkdir(installed, 0700)
+	os.WriteFile(filepath.Join(installed, "original"), nil, 0600)
+	bin := t.TempDir()
+	os.WriteFile(filepath.Join(bin, "open"), []byte("#!/bin/sh\n"), 0700)
+	cmd := exec.Command("/bin/bash", "-c", updateScript, "update", "999999", installed, stage, "0.8.1", "ABCDE12345")
+	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("the helper installed another publisher's app: %s", out)
+	}
+	if _, err := os.Stat(filepath.Join(installed, "original")); err != nil {
+		t.Fatal("the installed app was replaced")
 	}
 }

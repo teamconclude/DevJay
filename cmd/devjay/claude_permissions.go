@@ -19,6 +19,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	"golang.org/x/sys/unix"
 )
@@ -29,6 +30,7 @@ const claudePermissionLimit = 64 * 1024
 // cancellation and process/session revalidation remain the authority.
 const claudePermissionTimeout = 24 * time.Hour
 const claudePermissionReconnectGrace = 30 * time.Second
+const claudePermissionAcknowledgeTimeout = 15 * time.Second
 const claudeHookTimeoutSeconds = int(claudePermissionTimeout/time.Second) + 10
 
 // This deliberately omits transcript paths, permission suggestions and rule
@@ -52,7 +54,28 @@ func (r claudePermissionInput) valid() bool {
 		return false
 	}
 	var object map[string]json.RawMessage
-	return len(r.Input) > 0 && len(r.Input) <= claudePermissionLimit/2 && json.Unmarshal(r.Input, &object) == nil && object != nil
+	return len(r.Input) > 0 && len(r.Input) <= claudePermissionLimit/2 && json.Unmarshal(r.Input, &object) == nil && object != nil && jsonDepth(r.Input) <= 64
+}
+
+// Indenting deeply nested input grows with the square of its depth: a few
+// kilobytes of brackets would expand to hundreds of megabytes.
+func jsonDepth(data []byte) int {
+	depth, deepest, quoted := 0, 0, false
+	for i := 0; i < len(data); i++ {
+		switch c := data[i]; {
+		case quoted && c == '\\':
+			i++
+		case c == '"':
+			quoted = !quoted
+		case quoted:
+		case c == '{' || c == '[':
+			depth++
+			deepest = max(deepest, depth)
+		case c == '}' || c == ']':
+			depth--
+		}
+	}
+	return deepest
 }
 
 // Claude keeps its process/registry cwd at the session root, while hook cwd
@@ -169,7 +192,13 @@ func startClaudePermissionServer(ctx context.Context, path string, verify func(i
 		for {
 			conn, err := listener.AcceptUnix()
 			if err != nil {
-				return
+				// Only a closed listener is final. Running out of file descriptors
+				// passes, and must not disable the bridge until the next launch.
+				if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+					return
+				}
+				time.Sleep(200 * time.Millisecond)
+				continue
 			}
 			select {
 			case slots <- struct{}{}:
@@ -493,10 +522,18 @@ func dialClaudePermissionSocket(ctx context.Context, path string) (net.Conn, err
 
 func awaitClaudePermissionDecision(ctx context.Context, conn net.Conn, request claudePermissionWireRequest, connectionDeadline, lifetimeDeadline time.Time) (decision string, disconnected bool) {
 	defer conn.Close()
+	// The app acknowledges within seconds when it works. Never let one that is
+	// stuck keep Claude waiting for the whole lifetime of the request.
+	if acknowledge := time.Now().Add(claudePermissionAcknowledgeTimeout); acknowledge.Before(connectionDeadline) {
+		connectionDeadline = acknowledge
+	}
 	conn.SetDeadline(connectionDeadline)
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
-	if json.NewEncoder(conn).Encode(request) != nil {
+	// Escaping <, > and & would grow a large request past the size limit.
+	encoder := json.NewEncoder(conn)
+	encoder.SetEscapeHTML(false)
+	if encoder.Encode(request) != nil {
 		return "", false
 	}
 	decoder := json.NewDecoder(io.LimitReader(conn, 256))
@@ -534,15 +571,28 @@ func claudePermissionHookMode() bool {
 }
 func permissionHostKey(site, bundle string) string { return site + "\n" + bundle }
 func safePermissionText(text string) string {
-	// Keep control characters visible as escapes, including bidi controls that
-	// could otherwise disguise command text. Never silently remove arguments.
+	// Keep control and invisible characters visible as escapes: bidi controls,
+	// zero-width characters and unusual spaces could otherwise disguise command
+	// text. Never silently remove arguments.
 	var out strings.Builder
 	for _, r := range text {
-		if (r < 32 && r != '\n' && r != '\t') || r == 127 || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) {
-			fmt.Fprintf(&out, "\\u%04x", r)
-		} else {
+		switch {
+		case r == '\n' || r == '\t' || (unicode.IsPrint(r) && !invisibleRune(r)):
 			out.WriteRune(r)
+		case r > 0xffff:
+			fmt.Fprintf(&out, "\\U%08x", r)
+		default:
+			fmt.Fprintf(&out, "\\u%04x", r)
 		}
 	}
 	return out.String()
+}
+
+// Unicode classes these as letters, marks or symbols, but they draw nothing.
+func invisibleRune(r rune) bool {
+	switch r {
+	case 0x034f, 0x115f, 0x1160, 0x17b4, 0x17b5, 0x2800, 0x3164, 0xffa0:
+		return true
+	}
+	return unicode.Is(unicode.Variation_Selector, r)
 }

@@ -128,3 +128,15 @@ test('safe DOM rendering uses text nodes via textContent, fixed classes and exac
   const unsafe=parent();appendSyntax(unsafe,'x',[{text:'x',kind:'keyword onclick=boom'}]);
   assert.equal(unsafe.children[0].className,'');assert.equal(unsafe.children[0].textContent,'x');
 });
+
+test('characters that hide or reorder source are named without changing the text',()=>{
+ class Node{constructor(){this.children=[];this.dataset={};}append(...n){this.children.push(...n);}set textContent(v){this.text=v;}get textContent(){return (this.text||'')+this.children.map(n=>n.textContent).join('');}}
+ const document={createElement:()=>new Node()};
+ const parent=new Node();parent.ownerDocument=document;
+ const text='if (admin\u202e) // \u200bok';appendSyntax(parent,text,null);
+ assert.equal(parent.textContent,text);
+ const marked=parent.children.flatMap(n=>n.children).filter(n=>n.className==='hidden-character');
+ assert.deepEqual(marked.map(n=>n.dataset.code),['U+202E','U+200B']);
+ const plain=new Node();plain.ownerDocument=document;appendSyntax(plain,'const a = 1; // æøå 漢字 👍',null);
+ assert.equal(plain.children[0].children.length,0);
+});

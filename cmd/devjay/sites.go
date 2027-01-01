@@ -12,6 +12,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 )
 
 // userMessage is complete UI copy, intentionally capitalized and punctuated.
@@ -181,6 +182,10 @@ func loadSites(path string) (SiteConfig, error) {
 	return c, nil
 }
 func saveSites(path string, c SiteConfig) error {
+	// Keep a settings file that is linked from a dotfiles folder linked.
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		path = real
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
@@ -216,6 +221,10 @@ func newSite(path string, existing []Site) (Site, error) {
 	if !filepath.IsAbs(path) {
 		return Site{}, userMessage("Choose a folder or enter an absolute path (such as ~/c1).")
 	}
+	return newSiteAt(path, existing, 2*time.Second)
+}
+
+func newSiteAt(path string, existing []Site, limit time.Duration) (Site, error) {
 	resolved, err := filepath.EvalSymlinks(filepath.Clean(path))
 	if err != nil {
 		return Site{}, userMessage("That folder cannot be opened.")
@@ -225,8 +234,12 @@ func newSite(path string, existing []Site) (Site, error) {
 		return Site{}, userMessage("Choose a folder, not a file.")
 	}
 	for _, s := range existing {
-		old, err := os.Stat(s.Path)
-		if resolved == s.Path || (err == nil && os.SameFile(info, old)) {
+		if resolved == s.Path {
+			return Site{}, userMessage("That folder is already a Site.")
+		}
+		// Another Site's unavailable disk must not prevent adding this one.
+		old, answered := withinTime(limit, func() os.FileInfo { info, _ := os.Stat(s.Path); return info })
+		if answered && old != nil && os.SameFile(info, old) {
 			return Site{}, userMessage("That folder is already a Site.")
 		}
 	}

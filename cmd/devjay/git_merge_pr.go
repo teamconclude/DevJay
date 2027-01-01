@@ -22,6 +22,30 @@ func (c SiteConfig) mergeMethod() string {
 	return "rebase"
 }
 
+type submittedReview struct {
+	State       string
+	SubmittedAt time.Time
+	Author      struct{ Login string }
+}
+
+// GitHub's latestReviews lists each reviewer's newest review of any kind, so a
+// later comment hides their open change request. Only another verdict or a
+// dismissal settles one.
+func changesStillRequested(reviews []submittedReview) bool {
+	reviews = slices.Clone(reviews)
+	slices.SortStableFunc(reviews, func(a, b submittedReview) int { return a.SubmittedAt.Compare(b.SubmittedAt) })
+	requested := map[string]bool{}
+	for _, review := range reviews {
+		switch review.State {
+		case "CHANGES_REQUESTED":
+			requested[review.Author.Login] = true
+		case "APPROVED", "DISMISSED":
+			delete(requested, review.Author.Login)
+		}
+	}
+	return len(requested) > 0
+}
+
 // Read-only checks during preparation and again immediately before merging.
 // GitHub still enforces its rules when the expected-head merge is submitted.
 func checkPRMerge(ctx context.Context, p *CheckoutPlan) error {
@@ -35,10 +59,10 @@ func checkPRMerge(ctx context.Context, p *CheckoutPlan) error {
 	var current struct {
 		pullRequest
 		MergeStateStatus, BaseRefOid string
-		LatestReviews                []struct{ State string }
+		Reviews                      []submittedReview
 	}
 	out, err := runCommand(ctx, 15*time.Second, "gh", "pr", "view", strconv.Itoa(pr.Number), "--repo", "github.com/"+pr.repo,
-		"--json", pinnedPRFields+",mergeable,mergeStateStatus,baseRefOid,latestReviews")
+		"--json", pinnedPRFields+",mergeable,mergeStateStatus,baseRefOid,reviews")
 	if err != nil || json.Unmarshal(out, &current) != nil {
 		return errors.New("Could not check the PR's merge readiness on GitHub.")
 	}
@@ -46,7 +70,7 @@ func checkPRMerge(ctx context.Context, p *CheckoutPlan) error {
 		return errors.New("The PR, approval, or base branch changed. Reopen the action to review it again.")
 	}
 	// Without required reviews, do not rely on the decision alone.
-	if pr.Unreviewed && slices.ContainsFunc(current.LatestReviews, func(r struct{ State string }) bool { return r.State == "CHANGES_REQUESTED" }) {
+	if pr.Unreviewed && changesStillRequested(current.Reviews) {
 		return errors.New("A reviewer requested changes on this PR. Resolve the review on GitHub, then reopen the action.")
 	}
 	if current.Mergeable != "MERGEABLE" || current.MergeStateStatus != "CLEAN" {

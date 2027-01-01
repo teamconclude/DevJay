@@ -127,7 +127,8 @@ func (m *siteManager) reviewCloseError(id, message string) {
 // process-crash reloads are handled by the frontend's restored edit session.
 func (m *siteManager) deferReviewEditorRecovery(now time.Time) {
 	for id, viewer := range m.viewers {
-		if !viewer.reviewEditing && !viewer.reviewSaving {
+		unsavedPRDraft := viewer.prReview != nil && viewer.prReview.draftGuard
+		if !viewer.reviewEditing && !viewer.reviewSaving && !unsavedPRDraft {
 			continue
 		}
 		if recovery := m.recovery.views[id]; recovery != nil && !recovery.due.IsZero() {

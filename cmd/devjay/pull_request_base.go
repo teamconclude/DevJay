@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 )
@@ -38,11 +39,8 @@ func openPullRequestBase(data []byte, repo string) string {
 // base. The base is deliberately not part of gitMeta.key(), which resets this
 // cache. Report a change so the caller can fetch and compare the new branch.
 func (c *remoteCache) updatePullRequestBase(ctx context.Context, m gitMeta, prs []byte) bool {
-	base := openPullRequestBase(prs, m.GitHubRepo)
-	// The default branch itself is never compared, even with its own release PR.
-	if base == m.DefaultBranch || base == m.Branch || m.Branch == m.DefaultBranch {
-		base = ""
-	}
+	c.PRBaseKnown = true
+	base := m.comparisonBase(prs)
 	if base == c.PRBase {
 		return false
 	}
@@ -51,6 +49,42 @@ func (c *remoteCache) updatePullRequestBase(ctx context.Context, m gitMeta, prs 
 	}
 	c.PRBase, c.BaseChecked, c.BaseError = base, time.Time{}, ""
 	return true
+}
+
+// A PR's source is the branch's name on the remote. The local name can differ,
+// and may even equal the name of the branch that the PR merges into.
+func (m gitMeta) comparisonBase(prs []byte) string {
+	base := openPullRequestBase(prs, m.GitHubRepo)
+	// The default branch itself is never compared, even with its own release PR.
+	if base == m.DefaultBranch || base == m.pullRequestBranch() || m.Branch == m.DefaultBranch {
+		return ""
+	}
+	return base
+}
+
+func (m gitMeta) hasPullRequestLookup() bool {
+	return m.GitHubRepo != "" && m.Branch != "(detached)" && !m.Initial
+}
+
+// The monitor's last answer can be minutes old. A PR retargeted since then
+// leaves every branch tip unchanged, so no Git check would notice. Ask GitHub
+// again before acting. Only a plan that already disclosed an unverified base
+// may continue without an answer.
+func verifyPullRequestBase(ctx context.Context, p *CheckoutPlan, m gitMeta) error {
+	if !usesComparisonBase(p.Kind) || !m.hasPullRequestLookup() {
+		return nil
+	}
+	prs, err := listOpenBranchPRs(ctx, m)
+	if err != nil || pullRequestHeads(prs, m.GitHubRepo) == nil {
+		if p.BaseUnverified {
+			return nil
+		}
+		return errors.New("Could not verify on GitHub which branch this work merges into. Check your connection and try again.")
+	}
+	if m.comparisonBase(prs) != p.prBase.branch {
+		return errors.New("The pull request's target branch changed on GitHub. Refresh the Site and review the action again.")
+	}
+	return nil
 }
 
 // GitHub names are used in refs and commands. --branch also expands shorthand
@@ -63,7 +97,13 @@ func exactBranchName(ctx context.Context, path, name string) bool {
 // The PR may target another branch than the default. Until GitHub has answered
 // or failed once, the default-branch count could be unrelated to this branch.
 func awaitingPullRequestBase(m gitMeta, c remoteCache) bool {
-	return m.GitHubRepo != "" && m.Branch != "(detached)" && !m.Initial && c.ChecksAttempted.IsZero()
+	return m.hasPullRequestLookup() && c.ChecksAttempted.IsZero()
+}
+
+// No lookup has succeeded for this branch yet, so the default branch is only an
+// assumption. This is normal without the GitHub CLI; say so and carry on.
+func unverifiedPullRequestBase(m gitMeta, c remoteCache) bool {
+	return m.hasPullRequestLookup() && m.Branch != m.DefaultBranch && !c.PRBaseKnown
 }
 
 func (m gitMeta) withPullRequestBase(branch string) gitMeta {

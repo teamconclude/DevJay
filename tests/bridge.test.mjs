@@ -72,3 +72,11 @@ test('shortcut changes wait for native registration and persistence acknowledgem
  await Promise.resolve();await Promise.resolve();assert.equal(finished,false);assert.ok(sent[1].requestID);
  bridge.reply({requestID:sent[1].requestID,error:'Shortcut unavailable'});assert.equal(await pending,false);
 });
+
+test('an automatic event does not clear another request\'s error',async()=>{
+ const reports=[];let fail='theme';
+ const bridge=createBridge(async name=>{if(name===`devjay:${fail}`)throw new Error('not saved');},(...args)=>reports.push(args),30);
+ await bridge.emit('theme','dark');assert.deepEqual(reports.at(-1),['not saved',true]);
+ await bridge.emit('fit-cards',{});assert.deepEqual(reports.at(-1),['not saved',true]);
+ fail='';await bridge.emit('theme','dark');assert.deepEqual(reports.at(-1),['',false]);
+});

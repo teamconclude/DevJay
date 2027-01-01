@@ -50,7 +50,7 @@ func branchReviewProvenance(ctx context.Context, v *GitView, f *BranchReviewFile
 	}
 	baselineIsHead := bytes.Equal(head, []byte(f.OldText))
 	var localHunks []BranchReviewHunk
-	if patch, err := branchReviewTextDiff(ctx, v.root, head, current, v.Review.IgnoreWhitespace); err == nil {
+	if patch, err := branchReviewTextDiff(ctx, head, current, v.Review.IgnoreWhitespace); err == nil {
 		localHunks = branchReviewParseHunks(patch)
 	}
 	origins := map[int]branchReviewLineOrigin{}

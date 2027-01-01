@@ -1,7 +1,7 @@
 #!/bin/bash
 # Arguments come from the verified update state, never from web content.
 set -euo pipefail
-pid=$1; bundle=$2; work=$3; version=$4
+pid=$1; bundle=$2; work=$3; version=$4; team=${5:-}
 recover() {
     status=$?
     if (( status != 0 )); then
@@ -15,7 +15,11 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
 new="$work/unpacked/DevJay.app"
-/usr/bin/codesign --verify --deep --strict "$new"
+requirement=()
+if [[ -n "$team" ]]; then
+    requirement=(-R "=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$team\"")
+fi
+/usr/bin/codesign --verify --deep --strict ${requirement[@]+"${requirement[@]}"} "$new"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$new/Contents/Info.plist")" == io.teamconclude.devjay ]]
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$new/Contents/Info.plist")" == "$version" ]]
 # Both bundles are on the same volume; preserve the old bundle on failure.

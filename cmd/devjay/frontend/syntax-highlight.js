@@ -182,6 +182,22 @@ export function syntaxLines(path, text = '') {
   return overflow ? syntaxPlainLines(text) : lines;
 }
 
+// These characters are invisible or reorder the text around them, so a diff
+// could read differently from what a compiler sees. Name each one in place. The
+// character itself stays, so copied source is unchanged.
+const hiddenCharacters = /[\u00ad\u061c\u115f\u1160\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufeff\uffa0]/;
+function appendVisibleCharacters(parent, value, document) {
+  for (const part of value.split(new RegExp(`(${hiddenCharacters.source})`))) {
+    if (!part) continue;
+    const node = document.createElement('span'); node.textContent = part;
+    if (hiddenCharacters.test(part)) {
+      const code = `U+${part.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}`;
+      node.className = 'hidden-character'; node.dataset.code = code; node.title = `Hidden character ${code}`;
+    }
+    parent.append(node);
+  }
+}
+
 // Render tokens through textContent only. Range slicing lets a diff renderer
 // keep its independent inline-change marks around the same source characters.
 export function appendSyntax(parent, text, tokens, from = 0, to = text.length) {
@@ -192,7 +208,8 @@ export function appendSyntax(parent, text, tokens, from = 0, to = text.length) {
     if (!value) return;
     const span = document.createElement('span');
     if (kind !== 'plain' && syntaxKinds.has(kind)) span.className = `syntax-${kind}`;
-    span.textContent = value; parent.append(span);
+    if (hiddenCharacters.test(value)) appendVisibleCharacters(span, value, document); else span.textContent = value;
+    parent.append(span);
   };
   if (!Array.isArray(tokens) || tokens.some(token => typeof token?.text !== 'string') || tokens.map(token => token.text).join('') !== text) {
     append(text.slice(from, to)); return parent;

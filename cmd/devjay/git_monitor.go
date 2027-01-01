@@ -193,15 +193,40 @@ func pathAtOrBelow(path, root string) bool {
 	return root != "" && (path == root || strings.HasPrefix(path, strings.TrimSuffix(root, string(filepath.Separator))+string(filepath.Separator)))
 }
 
+// Only metadata that a reading uses. Git and its filters also write caches and
+// temporary files here while reading, which must not schedule another reading.
+func gitMetadataRelevant(path string) bool {
+	if strings.HasSuffix(path, ".lock") {
+		return false
+	}
+	top, _, _ := strings.Cut(path, string(filepath.Separator))
+	switch top {
+	case "modules": // Only a submodule's checked-out commit is compared.
+		return filepath.Base(path) == "HEAD" || strings.Contains(path, "/refs/heads/")
+	case "HEAD", "ORIG_HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG",
+		"index", "packed-refs", "config", "config.worktree", "commondir", "gitdir", "shallow",
+		"refs", "reftable", "logs", "rebase-merge", "rebase-apply", "sequencer", "info":
+		return true
+	}
+	return false
+}
+
 func (r gitObservationRoots) relevant(event filesystemEvent) bool {
 	if event.Rescan {
 		return true
 	}
 	path := filepath.Clean(event.Path)
+	// A linked worktree's own directory lies below the common one.
 	for _, metadata := range []string{r.gitDir, r.common} {
-		if metadata != "" && pathAtOrBelow(path, metadata) &&
-			(pathAtOrBelow(path, filepath.Join(metadata, "objects")) || strings.HasSuffix(path, ".lock")) {
-			return false
+		if metadata == "" || path == metadata {
+			if metadata != "" {
+				return true
+			}
+			continue
+		}
+		if pathAtOrBelow(path, metadata) {
+			relative, err := filepath.Rel(metadata, path)
+			return err == nil && gitMetadataRelevant(relative)
 		}
 	}
 	// Watching an ancestor of a missing Site must not turn every unrelated home

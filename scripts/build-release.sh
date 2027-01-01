@@ -20,7 +20,8 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 # Never fall back to ad-hoc signing if signing was requested but is incomplete.
-if [[ -n "${CSC_LINK:-}" ]]; then
+if [[ -n "${CSC_LINK:-}${CSC_KEY_PASSWORD:-}${APPLE_ID:-}${APPLE_APP_SPECIFIC_PASSWORD:-}${APPLE_TEAM_ID:-}" ]]; then
+    : "${CSC_LINK:?Missing signing certificate}"
     : "${CSC_KEY_PASSWORD:?Missing certificate password}"
     : "${APPLE_ID:?Missing Apple ID}" "${APPLE_APP_SPECIFIC_PASSWORD:?Missing Apple password}" "${APPLE_TEAM_ID:?Missing Apple team}"
     printf '%s' "$CSC_LINK" | base64 --decode > "$work/certificate.p12"
@@ -34,6 +35,7 @@ if [[ -n "${CSC_LINK:-}" ]]; then
     [[ -n "$SIGNING_IDENTITY" && "$SIGNING_IDENTITY" != *$'\n'* ]] || { echo 'Expected one Developer ID Application identity.' >&2; exit 1; }
     export SIGNING_IDENTITY SIGNING_KEYCHAIN="$keychain" NOTARIZE=1
 else
+    echo 'Warning: no signing certificate. Copies signed with a Developer ID will reject this release.' >&2
     export SIGNING_IDENTITY=- NOTARIZE=0
 fi
 for architecture in arm64 amd64; do

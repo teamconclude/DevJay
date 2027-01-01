@@ -62,9 +62,8 @@ func (m *siteManager) openViewerFile(id string) {
 		return
 	}
 	v := *r.state
-	file, err := selectedEditorFile(&v)
-	if err != nil {
-		m.viewerEditorError(id, err)
+	if v.File < 0 || v.File >= len(v.Files) {
+		m.viewerEditorError(id, errors.New("Select an available file first."))
 		return
 	}
 	// Pin the explicitly displayed editor. Do not change applications silently if
@@ -83,11 +82,9 @@ func (m *siteManager) openViewerFile(id string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(m.app.Context(), 20*time.Second)
 		defer cancel()
-		// Revalidate the path immediately before giving it to another application.
-		current, err := selectedEditorFile(&v)
-		if err == nil && current != file {
-			err = errors.New("The file changed location. Select it again.")
-		}
+		// Resolve the path immediately before giving it to another application,
+		// and never on the manager queue: its disk may not be answering.
+		file, err := selectedEditorFile(&v)
 		if err == nil {
 			err = openFileInEditor(ctx, file, app)
 		}

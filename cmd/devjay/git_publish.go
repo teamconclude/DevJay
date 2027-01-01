@@ -52,8 +52,7 @@ func validatePublishBase(ctx context.Context, p *CheckoutPlan, m gitMeta, checkR
 	}
 	if checkRemote {
 		out, err := actionGit(ctx, p.path, "ls-remote", "--exit-code", "--heads", "--", p.publishBaseURL, "refs/heads/"+p.PublishBase)
-		fields := strings.Fields(string(out))
-		if err != nil || len(fields) != 2 || fields[0] != p.publishBaseHead || fields[1] != "refs/heads/"+p.PublishBase {
+		if err != nil || listedRemoteHead(out, "refs/heads/"+p.PublishBase) != p.publishBaseHead {
 			return errors.New("The base branch changed or could not be verified. Nothing was pushed." + manualPublish)
 		}
 	}

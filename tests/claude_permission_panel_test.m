@@ -44,7 +44,7 @@ static NSEventModifierFlags fakeModifiers(id object,SEL selector){(void)object;(
 @end
 static NSEvent *key(NSString *value,BOOL repeat){return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:permissionPanel.windowNumber context:nil characters:value charactersIgnoringModifiers:value isARepeat:repeat keyCode:0];}
 static void arm(DevJayPermissionPanel *panel,NSString *token){
- [panel closePopover];panel->token=[token copy];panel->sent=NO;
+ [panel closePopover];panel->token=[token copy];panel->sent=NO;panel->reviewed=YES;panel->moved=NO;panel->shownAt=0;
  panel->yes=[NSButton buttonWithTitle:@"Yes" target:nil action:nil];panel->no=[NSButton buttonWithTitle:@"No" target:nil action:nil];panel->hint=[NSTextField labelWithString:@""];
 }
 @interface HoverTestWindow : NSWindow {
@@ -140,6 +140,64 @@ static void hoverTests(void){
  devjay_update_claude_permissions("{}");assert(liveHotkeys==0&&!permissionPanel->token&&replies==before);
  [permissionPanel release];permissionPanel=nil;
  method_setImplementation(mouse,oldMouse);method_setImplementation(flags,oldFlags);
+}
+// A request that appears beneath a resting pointer must not turn the owner's
+// typing in another app into an answer.
+static void armingTests(void){
+ Method mouse=class_getClassMethod(NSEvent.class,@selector(mouseLocation));
+ Method flags=class_getClassMethod(NSEvent.class,@selector(modifierFlags));
+ IMP oldMouse=method_setImplementation(mouse,(IMP)fakeMouse),oldFlags=method_setImplementation(flags,(IMP)fakeModifiers);
+ HoverTestWindow *origin=[[[HoverTestWindow alloc]initWithContentRect:NSMakeRect(0,0,800,800) styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO]autorelease];origin.releasedWhenClosed=NO;
+ permissionPanel=[[HoverTestPanel alloc]initWithContentRect:NSMakeRect(300,100,400,300) styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];permissionPanel.releasedWhenClosed=NO;
+ int before=replies;
+ devjay_update_claude_permissions("{}");pointer=NSMakePoint(50,35);
+ devjay_update_claude_permissions("{\"site\\nhost\":[{\"token\":\"resting\"}]}");
+ setupHover(origin,@"resting");permission_sync_hover_keys();assert(liveHotkeys==0&&!permissionPanel->moved);
+ // Jitter is not a deliberate move, and a later snapshot keeps the origin.
+ pointer=NSMakePoint(52,36);devjay_update_claude_permissions("{\"site\\nhost\":[{\"token\":\"resting\"},{\"token\":\"later\"}]}");
+ permission_sync_hover_keys();[permissionPanel tick:nil];assert(liveHotkeys==0&&replies==before);
+ pointer=NSMakePoint(58,40);permission_sync_hover_keys();assert(permissionPanel->moved&&liveHotkeys==8);
+ // Once moved, returning to the first point keeps the shortcuts.
+ pointer=NSMakePoint(50,35);permission_sync_hover_keys();assert(liveHotkeys==8);
+ // Even a deliberate hover waits until the panel has been visible.
+ setupHover(origin,@"later");pointer=NSMakePoint(80,40);permissionPanel->shownAt=NSProcessInfo.processInfo.systemUptime;
+ permission_sync_hover_keys();assert(liveHotkeys==0&&permissionPanel->moved);
+ permissionPanel->shownAt-=permissionKeyDelay;[permissionPanel tick:nil];assert(liveHotkeys==8);
+ // Y cannot approve a request whose end was never visible; N still works.
+ permissionPanel->reviewed=NO;press(0);assert(replies==before&&!permissionPanel->sent&&liveHotkeys==8);
+ press(1);assert(replies==++before&&[lastDecision isEqual:@"deny"]);
+ [permissionPanel closePopover];[permissionPanel release];permissionPanel=nil;
+ method_setImplementation(mouse,oldMouse);method_setImplementation(flags,oldFlags);
+}
+// The real layout: the command leads, and Yes needs its end to be on screen.
+static void reviewTests(void){
+ NSWindow *origin=[[[HoverTestWindow alloc]initWithContentRect:NSMakeRect(0,0,800,800) styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO]autorelease];origin.releasedWhenClosed=NO;
+ ((HoverTestWindow *)origin)->available=((HoverTestWindow *)origin)->activeSpace=YES;
+ NSScreen *screen=NSScreen.screens.firstObject;
+ if(!screen){puts("Claude permission panel: layout review skipped without a display");return;}
+ NSRect anchor=NSMakeRect(NSMidX(screen.visibleFrame),NSMidY(screen.visibleFrame),40,20);
+ NSString *lines=[@"" stringByPaddingToLength:400 withString:@"x\n" startingAtIndex:0];
+ for(NSString *name in @[@"short",@"long"]){
+  BOOL isLong=[name isEqual:@"long"];
+  NSString *command=isLong?[lines stringByAppendingString:@"hidden-tail"]:@"printf test";
+  NSDictionary *request=@{@"token":name,@"title":@"Bash command",@"details":@"{}",@"preview":@{@"title":@"Bash command",@"description":@"Harmless words",@"sections":@[@{@"label":@"Command",@"kind":@"code",@"text":command}]}};
+  NSData *json=[NSJSONSerialization dataWithJSONObject:@{[name stringByAppendingString:@"\nhost"]:@[request]} options:0 error:nil];
+  NSString *encoded=[[[NSString alloc]initWithData:json encoding:NSUTF8StringEncoding]autorelease];devjay_update_claude_permissions(encoded.UTF8String);
+  assert(permission_show(origin,anchor,name,@"host"));
+  NSString *text=permissionPanel->details.string;
+  assert([text hasPrefix:[@"Command\n" stringByAppendingString:command]]&&[text hasSuffix:@"Claude’s description\nHarmless words"]);
+  int before=replies;
+  if(isLong){
+   assert(!permissionPanel->reviewed&&!permissionPanel->yes.enabled&&permissionPanel->no.enabled);
+   assert([permissionPanel->hint.stringValue containsString:@"scroll to the end"]);
+   [permissionPanel chooseYes:nil];[permissionPanel handlePermissionKey:@"y"];assert(replies==before&&!permissionPanel->sent);
+   [permissionPanel->detailsScroll.contentView scrollToPoint:NSMakePoint(0,NSMaxY(permissionPanel->details.frame)-permissionPanel->detailsScroll.contentSize.height)];
+  }
+  assert(permissionPanel->reviewed&&permissionPanel->yes.enabled);
+  [permissionPanel chooseYes:nil];assert(replies==before+1&&[lastDecision isEqual:@"allow"]);
+  [permissionPanel closePopover];
+ }
+ [permissionPanel release];permissionPanel=nil;
 }
 static void feedbackTests(void){
  HoverTestWindow *origin=[[[HoverTestWindow alloc]initWithContentRect:NSMakeRect(0,0,800,800) styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO]autorelease];origin.releasedWhenClosed=NO;
@@ -237,6 +295,8 @@ int main(void){@autoreleasepool{
  [panel toggleDetails:nil];assert(!panel->showingRaw&&[panel->details.string containsString:@"Command\nprintf test"]&&replies==7&&[panel->token isEqual:@"preview"]);
  permission_close(nil);
  hoverTests();
+ armingTests();
+ reviewTests();
  feedbackTests();
  responseButtonTests();
  puts("Claude permission panel: hover scope, inactive focus, key repeats, lifecycle, conflicts and response tests passed");

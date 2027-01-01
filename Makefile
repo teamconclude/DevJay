@@ -9,7 +9,7 @@ GO_TEST_TIMEOUT ?= 20m
 .PHONY: build run check installer release
 build:
 	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
-	CGO_ENABLED=1 ./scripts/go.sh build -ldflags="$(GO_LINK_FLAGS) -X main.buildChannel=development" -o "$(APP)/Contents/MacOS/DevJay" ./cmd/devjay
+	CGO_ENABLED=1 ./scripts/go.sh build -tags production -ldflags="$(GO_LINK_FLAGS) -X main.buildChannel=development" -o "$(APP)/Contents/MacOS/DevJay" ./cmd/devjay
 	cp build/DevJay.icns "$(APP)/Contents/Resources/DevJay.icns"
 	cp build/Info.plist "$(APP)/Contents/Info.plist"
 	codesign --force --sign - "$(APP)"
@@ -91,6 +91,10 @@ check:
 	trap 'rm -f "$$pr_review_bin"' EXIT; \
 	clang -Wall -Wextra -Werror -fblocks -framework AppKit -framework WebKit tests/pr_review_layout_test.m -o "$$pr_review_bin"; \
 	"$$pr_review_bin"
+	@set -e; policy_bin=$$(mktemp "$${TMPDIR:-/tmp}/devjay-content-policy.XXXXXX"); \
+	trap 'rm -f "$$policy_bin"' EXIT; \
+	clang -Wall -Wextra -Werror -Wno-unused-parameter -fblocks -framework AppKit -framework WebKit tests/content_policy_test.m -o "$$policy_bin"; \
+	"$$policy_bin"
 	./scripts/go.sh test -timeout="$(GO_TEST_TIMEOUT)" -ldflags="$(GO_LINK_FLAGS)" ./...
 	./scripts/go.sh vet ./...
 	node --input-type=module --check < cmd/devjay/frontend/app.js

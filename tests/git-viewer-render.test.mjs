@@ -781,3 +781,16 @@ test('unified and side-by-side diffs mark word changes, including reflowed state
  const hit=view.root.querySelector('.git-diff').querySelector('.diff-search-hit');
  assert.equal(hit.textContent,'outs');assert.ok(view.root.querySelector('.git-inline-change').contains(hit)||marks().includes('|outsider'));
 });
+
+test('a very long diff is shown in pages and difference navigation crosses them',()=>{
+ const lines=Array.from({length:12000},(_,i)=>i===5?'-first old\n+first new':i===11000?'-last old\n+last new':` line ${i}`);
+ const view=viewer();view.render(state({diff:'@@ -1,12000 +1,12000 @@\n'+lines.join('\n')}));
+ const diff=view.root.querySelector('.git-diff'),rows=()=>view.root.querySelectorAll('.git-diff-line').length;
+ assert.ok(rows()<=5000,String(rows()));assert.match(diff.textContent,/first new/);assert.doesNotMatch(diff.textContent,/last new/);
+ assert.match(view.root.querySelector('.git-diff-position').textContent,/1 \/ 2/);
+ control(view,'Next difference').click();
+ assert.match(diff.textContent,/last new/);assert.ok(rows()<=5000);assert.match(view.root.querySelector('.git-diff-position').textContent,/2 \/ 2/);
+ layoutButton(view,'Side by side')?.click();
+ control(view,'Previous difference').click();
+ assert.match(diff.textContent,/first new/);assert.match(view.root.querySelector('.git-diff-position').textContent,/1 \/ 2/);
+});

@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
 )
 
 func saveBranchReviewFile(ctx context.Context, v *GitView, expectedToken, content string) error {
@@ -53,6 +55,13 @@ func saveBranchReviewFile(ctx context.Context, v *GitView, expectedToken, conten
 	if err := validate(); err != nil {
 		return err
 	}
+	// Saving replaces the file, which would undo both of these silently.
+	if selected.info.Mode().Perm()&0200 == 0 {
+		return errors.New("This file is read-only. Change its permissions before saving.")
+	}
+	if stat, ok := selected.info.Sys().(*syscall.Stat_t); ok && stat.Nlink > 1 {
+		return errors.New("This file is hard-linked to another file. Edit it in your editor to keep them together.")
+	}
 	if err := branchReviewIdentity(ctx, v); err != nil {
 		return err
 	}
@@ -86,6 +95,9 @@ func saveBranchReviewFile(ctx context.Context, v *GitView, expectedToken, conten
 		err = tmp.Chmod(selected.info.Mode().Perm())
 	}
 	if err == nil {
+		copyExtendedAttributes(filepath.Join(v.root, path), tmp)
+	}
+	if err == nil {
 		err = tmp.Sync()
 	}
 	closeErr := tmp.Close()
@@ -95,11 +107,8 @@ func saveBranchReviewFile(ctx context.Context, v *GitView, expectedToken, conten
 	if err != nil {
 		return err
 	}
-	// Check the actual destination again immediately before the atomic replacement.
+	// The checks that start Git are slow, so the file itself is checked last.
 	if err := branchReviewParentsRegular(v.root, path); err != nil {
-		return err
-	}
-	if err := validate(); err != nil {
 		return err
 	}
 	if err := branchReviewIdentity(ctx, v); err != nil {
@@ -110,7 +119,17 @@ func saveBranchReviewFile(ctx context.Context, v *GitView, expectedToken, conten
 	if parentErr != nil || currentErr != nil || !os.SameFile(openedParent, currentParent) {
 		return errors.New("The containing folder changed. Refresh before saving.")
 	}
-	if err := parent.Rename(name, filepath.Base(path)); err != nil {
+	if err := validate(); err != nil {
+		return err
+	}
+	if err := replaceReviewedFile(parent, name, filepath.Base(path), func() error {
+		// The displaced file is now under the temporary name.
+		data, info, err := readBranchReviewWorktree(v.root, filepath.Join(filepath.Dir(path), name))
+		if err != nil || info == nil || !os.SameFile(info, selected.info) || branchReviewToken(v, path, data, info.Mode()) != expectedToken {
+			return errors.New("Another program saved this file at the same moment. Its version was kept, and your draft is kept here; copy it before refreshing.")
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 	base, ignore := v.Review.BaseRef, v.Review.IgnoreWhitespace
@@ -124,4 +143,52 @@ func saveBranchReviewFile(ctx context.Context, v *GitView, expectedToken, conten
 	next.Note = "Saved to the working tree. The index and commits were not changed."
 	v.Review = &next
 	return nil
+}
+
+// Even right after a check, an editor can save before the replacement. Exchange
+// the two files atomically, then look at what was actually displaced, and
+// exchange them back if it was not the version that the user edited.
+func replaceReviewedFile(parent *os.Root, temporary, name string, displacedIsExpected func() error) error {
+	directory, err := parent.Open(".")
+	if err != nil {
+		return err
+	}
+	defer directory.Close()
+	fd := int(directory.Fd())
+	err = unix.RenameatxNp(fd, temporary, fd, name, unix.RENAME_SWAP)
+	if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EINVAL) {
+		return parent.Rename(temporary, name) // Some network and external disks.
+	}
+	if err != nil {
+		return err
+	}
+	if changed := displacedIsExpected(); changed != nil {
+		if err := unix.RenameatxNp(fd, temporary, fd, name, unix.RENAME_SWAP); err != nil {
+			return errors.New("Another program saved this file at the same moment, and its version could not be put back. Inspect the file before continuing.")
+		}
+		return changed
+	}
+	return nil
+}
+
+// Finder tags, quarantine and similar data belong to the file, not its bytes.
+func copyExtendedAttributes(source string, target *os.File) {
+	size, err := unix.Llistxattr(source, nil)
+	if err != nil || size <= 0 {
+		return
+	}
+	names := make([]byte, size)
+	if size, err = unix.Llistxattr(source, names); err != nil {
+		return
+	}
+	for _, name := range bytes.Split(bytes.TrimSuffix(names[:size], []byte{0}), []byte{0}) {
+		length, err := unix.Lgetxattr(source, string(name), nil)
+		if err != nil || length > 1<<20 {
+			continue
+		}
+		value := make([]byte, length)
+		if length, err = unix.Lgetxattr(source, string(name), value); err == nil {
+			_ = unix.Fsetxattr(int(target.Fd()), string(name), value[:length], 0)
+		}
+	}
 }

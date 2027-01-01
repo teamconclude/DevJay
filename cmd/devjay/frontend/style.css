@@ -812,3 +812,7 @@ button.status-line.status-link { padding: 2px 0; margin: -2px 0; width: 100%; fl
 
 .settings-actions .app-update { order:-1; margin-right:auto; min-width:0; max-width:calc(100% - 80px); }
 .settings-actions .app-update .help { min-width:0; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+
+/* The character inside is invisible; isolation keeps it from reordering the line. */
+.hidden-character { unicode-bidi: isolate; }
+.hidden-character::before { content: attr(data-code); padding: 0 3px; margin: 0 1px; border: 1px solid currentColor; border-radius: 3px; color: #d1604d; font-size: .8em; }

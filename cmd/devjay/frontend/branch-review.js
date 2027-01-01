@@ -228,11 +228,19 @@ export function createBranchReview(root, request, options = {}) {
     const model = diffModel(data);
     return presentation === 'continuous' ? reviewVisibleRows(model.rows, expanded.get(path) || new Set()) : model.rows;
   }
+  // Kept for every loaded file, unlike the few complete results in searchCache.
+  let matchCounts = new WeakMap(), countedQuery = '';
+  function matchingRowCount(data) {
+    if (countedQuery !== findInput.value) { countedQuery = findInput.value; matchCounts = new WeakMap(); }
+    let count = matchCounts.get(data);
+    if (count === undefined) { count = searchResult(data).matchingRows; matchCounts.set(data, count); }
+    return count;
+  }
   function updateFindStatus() {
     if (!findInput.value) { findStatus.textContent = 'Type to filter diff text'; return; }
     const files = presentation === 'continuous' ? matchingFiles() : (selectedFile() ? [selectedFile()] : []);
     const loaded = files.filter(file => cache.has(file.path));
-    const count = loaded.reduce((total, file) => total + searchResult(cache.get(file.path)).matchingRows, 0);
+    const count = loaded.reduce((total, file) => total + matchingRowCount(cache.get(file.path)), 0);
     findStatus.textContent = `${count} matching ${count === 1 ? 'line' : 'lines'}${presentation === 'continuous' ? ` · ${loaded.length} / ${files.length} files loaded` : ''}`;
   }
   function closeFind() {
@@ -561,18 +569,19 @@ export function createBranchReview(root, request, options = {}) {
     }
     if (!files.length) fragment.append(el('div', 'br-empty-state', view?.loading ? 'Loading branch comparison…' : view?.error ? 'Refresh to retry the branch comparison.' : view?.files?.length ? 'No files match your filters. Adjust the search or show ignored files.' : 'There are no changes to review.'));
     content.replaceChildren(fragment);
-    for (const file of files) renderCard(file.path);
+    // One status update covers them all; per card it would be files squared.
+    for (const file of files) renderCard(file.path, false);
     content.scrollTop = oldScroll;
     renderKey = contentKey();
     updateFindStatus();
     observeCards();
     return true;
   }
-  function renderCard(path) {
+  function renderCard(path, status = true) {
     const card = cards.get(path); if (!card) return;
     options.beforeRender?.(card);
     const data = cache.get(path), file = view?.files?.find(file => file.path === path);
-    updateFindStatus();
+    if (status) updateFindStatus();
     const horizontal = [...card.querySelectorAll('.br-horizontal-scroll')].map(node => node.scrollLeft);
     const heading = el('header', 'br-file-heading');
     heading.append(el('strong', '', path));

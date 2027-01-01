@@ -104,8 +104,8 @@ func applyRebaseAndPush(ctx context.Context, p *CheckoutPlan, expectedHead *stri
 		if _, err := actionGit(ctx, p.path, "update-ref", "--no-deref", "-m", "DevJay: apply checked rebase and push", "refs/heads/"+p.Branch, check.NewHead, p.Head); err != nil {
 			return errors.New("The branch changed. The checkout is detached; original commits are preserved.")
 		}
-		if _, err := actionGit(ctx, p.path, "switch", "--no-guess", "--no-overwrite-ignore", "--no-recurse-submodules", "--", p.Branch); err != nil {
-			return errors.New("The branch was rebased but the checkout is detached. Reattach it manually.")
+		if err := reattachBranch(ctx, p, p.Branch, check.NewHead, "The branch was rebased but the checkout is detached. Reattach it manually."); err != nil {
+			return err
 		}
 		rebased = true
 		*expectedHead = check.NewHead

@@ -39,7 +39,17 @@ read -r digest filename < "$work/checksum"
 (cd "$work" && printf '%s  %s\n' "$digest" "$name" | shasum -a 256 -c -)
 ditto -x -k "$work/$name" "$work/unpacked"
 app="$work/unpacked/DevJay.app"
-codesign --verify --deep --strict "$app"
+# A signed installation only accepts an update from the same Developer ID team.
+requirement=()
+if [[ -e "$dest/DevJay.app" ]]; then
+    signature=$(codesign --display --verbose=2 "$dest/DevJay.app" 2>&1 || true)
+    team=$(sed -n 's/^TeamIdentifier=\([A-Z0-9]\{10\}\)$/\1/p' <<< "$signature")
+    if [[ -n "$team" ]]; then
+        requirement=(-R "=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$team\"")
+    fi
+fi
+codesign --verify --deep --strict ${requirement[@]+"${requirement[@]}"} "$app" ||
+    { echo 'The download is not signed by the publisher of the installed app.' >&2; exit 1; }
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" == io.teamconclude.devjay ]]
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" == "$version" ]]
 running() {

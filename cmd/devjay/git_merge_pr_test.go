@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -476,7 +477,7 @@ func TestMergeUnreviewedPR(t *testing.T) {
 			}
 			f.write("pr.json", pr)
 		}
-		change(map[string]any{"reviewDecision": "", "latestReviews": []map[string]string{{"state": "COMMENTED"}}})
+		change(map[string]any{"reviewDecision": "", "reviews": []any{reviewFixture("a", "COMMENTED", 1)}})
 		return f, change
 	}
 	t.Run("merge", func(t *testing.T) {
@@ -493,7 +494,9 @@ func TestMergeUnreviewedPR(t *testing.T) {
 	for name, fields := range map[string]map[string]any{
 		"review required":   {"reviewDecision": "REVIEW_REQUIRED"},
 		"changes requested": {"reviewDecision": "CHANGES_REQUESTED"},
-		"undecided changes": {"latestReviews": []map[string]string{{"state": "APPROVED"}, {"state": "CHANGES_REQUESTED"}}},
+		"undecided changes": {"reviews": []any{reviewFixture("a", "APPROVED", 1), reviewFixture("b", "CHANGES_REQUESTED", 2)}},
+		"comment after":     {"reviews": []any{reviewFixture("b", "CHANGES_REQUESTED", 1), reviewFixture("b", "COMMENTED", 2)}},
+		"out of order":      {"reviews": []any{reviewFixture("b", "CHANGES_REQUESTED", 2), reviewFixture("b", "APPROVED", 1)}},
 		"draft":             {"isDraft": true},
 		"blocked":           {"mergeStateStatus": "BLOCKED"},
 		"checks":            {"mergeStateStatus": "UNSTABLE"},
@@ -529,4 +532,18 @@ func TestMergeUnreviewedPR(t *testing.T) {
 			t.Fatal("unreviewed PR accepted as approved")
 		}
 	})
+}
+
+func reviewFixture(login, state string, hour int) map[string]any {
+	return map[string]any{"author": map[string]string{"login": login}, "state": state, "submittedAt": fmt.Sprintf("2026-01-01T%02d:00:00Z", hour)}
+}
+
+func TestSettledChangeRequestsDoNotBlockMerging(t *testing.T) {
+	for _, verdict := range []string{"APPROVED", "DISMISSED"} {
+		data, _ := json.Marshal([]any{reviewFixture("a", "CHANGES_REQUESTED", 1), reviewFixture("a", verdict, 2), reviewFixture("a", "COMMENTED", 3)})
+		var reviews []submittedReview
+		if err := json.Unmarshal(data, &reviews); err != nil || changesStillRequested(reviews) {
+			t.Errorf("%s did not settle the request: %v", verdict, err)
+		}
+	}
 }
