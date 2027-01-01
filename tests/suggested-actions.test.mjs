@@ -53,6 +53,12 @@ class Element {
  setAttribute(name,value){this.attrs[name]=value;}
 }
 function nodes(root) {const result=[];const walk=n=>{result.push(n);n.children.forEach(walk);};walk(root);return result;}
+// Node has sessionStorage only from version 25. Give a test the window's own.
+function withSessionStorage(fn) {
+ const previous=Object.getOwnPropertyDescriptor(globalThis,'sessionStorage'),stored=new Map();
+ Object.defineProperty(globalThis,'sessionStorage',{configurable:true,value:{getItem:k=>stored.get(k)??null,setItem:(k,v)=>stored.set(k,v)}});
+ try{fn();}finally{if(previous)Object.defineProperty(globalThis,'sessionStorage',previous);else delete globalThis.sessionStorage;}
+}
 function withDocument(fn) {const previous=globalThis.document;globalThis.document={createElement:tag=>new Element(tag)};try{fn();}finally{globalThis.document=previous;}}
 
 const classNode=(root,name)=>nodes(root).find(n=>n.className?.split(' ').includes(name));
@@ -734,7 +740,7 @@ test('failed cancellation leaves an update paused and available for an explicit 
  } finally {globalThis.document=previous;}
 });
 
-test('review: reload after Escape keeps fast-forward paused', t => withDocument(() => {
+test('review: reload after Escape keeps fast-forward paused', t => withSessionStorage(() => withDocument(() => {
   t.mock.timers.enable({apis:['setTimeout','Date'], now:1000});
   const events = [];
   const mount = () => mountSuggestedActions(new Element('root'), () => {}, (...args) => events.push(args));
@@ -748,19 +754,15 @@ test('review: reload after Escape keeps fast-forward paused', t => withDocument(
   t.mock.timers.tick(5001);
   assert.deepEqual(events.filter(([op]) => op === 'action-confirm'), []);
   second.dispose();
-}));
+})));
 
-test('a reloaded page does not restart a stopped update countdown',t=>withDocument(()=>{
+test('a reloaded page does not restart a stopped update countdown',t=>withSessionStorage(()=>withDocument(()=>{
  t.mock.timers.enable({apis:['setTimeout','Date'],now:1000});
- const previous=Object.getOwnPropertyDescriptor(globalThis,'sessionStorage'),stored=new Map();
- Object.defineProperty(globalThis,'sessionStorage',{configurable:true,value:{getItem:k=>stored.get(k)??null,setItem:(k,v)=>stored.set(k,v)}});
- try{
   const calls=[],mount=()=>mountSuggestedActions(new Element('root'),()=>{},(...args)=>{calls.push(args);return true;});
   const first=mount();first(updateState('reloaded'));first.escape();first.dispose();
   const second=mount();second(updateState('reloaded'));t.mock.timers.tick(20000);assert.deepEqual(calls,[]);
   second(updateState('next plan'));t.mock.timers.tick(5001);assert.deepEqual(calls,[['action-confirm','next plan']]);second.dispose();
- }finally{previous?Object.defineProperty(globalThis,'sessionStorage',previous):delete globalThis.sessionStorage;}
-}));
+})));
 
 test('confirmations disclose force pushes, skipped hooks and an unverified base',()=>withDocument(()=>{
  const shown=(kind,patch)=>{
