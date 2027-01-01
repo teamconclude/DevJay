@@ -124,6 +124,9 @@ func (m *siteManager) handleNativeMonitorEvents(flags nativeMonitorFlags, now ti
 func (m *siteManager) pollMonitoring(now time.Time) {
 	m.pollProfiles(now)
 	m.pollFolders(now)
+	if !m.recovery.paused {
+		m.releaseUnmappedClaudePermissions()
+	}
 	if m.monitor.nativeDue.IsZero() || !now.Before(m.monitor.nativeDue) {
 		m.recoverViews()
 		m.monitor.windowsValid = false
@@ -154,7 +157,10 @@ func (m *siteManager) nextMonitorDelay(now time.Time) time.Duration {
 		due = now
 	}
 	if !m.recovery.paused {
-		due = earlierDeadline(due, m.profiles.due)
+		if m.configError == nil { // Profiles are not polled without a readable configuration.
+			due = earlierDeadline(due, m.profiles.due)
+		}
+		due = earlierDeadline(due, m.nextClaudePermissionRelease(now))
 		if !m.folders.busy && m.configError == nil {
 			if m.folders.due.IsZero() {
 				due = now

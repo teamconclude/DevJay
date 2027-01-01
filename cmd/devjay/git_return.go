@@ -122,8 +122,5 @@ func replaceTargetForReturn(ctx context.Context, p *CheckoutPlan, result *Checko
 	if _, err := actionGit(ctx, p.path, "update-ref", "--no-deref", "-m", "DevJay: return to confirmed target", "refs/heads/"+p.Target, p.TargetHead, p.targetLocalHead); err != nil {
 		return fmt.Errorf("Local %s changed during the return. The checkout is detached; the feature branch and recovery references were kept. Finish manually.", p.Target)
 	}
-	if _, err := actionGit(ctx, p.path, "switch", "--no-guess", "--no-overwrite-ignore", "--no-recurse-submodules", "--", p.Target); err != nil {
-		return fmt.Errorf("Local %s was updated, but could not be checked out. Its previous tip is preserved in the target-branch recovery reference. The feature branch was kept; finish manually.", p.Target)
-	}
-	return nil
+	return reattachBranch(ctx, p, p.Target, p.TargetHead, fmt.Sprintf("Local %s was updated, but could not be checked out. Its previous tip is preserved in the target-branch recovery reference. The feature branch was kept; finish manually.", p.Target))
 }

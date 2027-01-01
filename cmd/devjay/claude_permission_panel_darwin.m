@@ -6,6 +6,9 @@ extern void goDevJayClaudePermissionDecision(char *, char *);
 extern void devjay_set_permission_hover(BOOL (*show)(NSWindow *, NSRect, NSString *, NSString *), void (*close)(NSWindow *));
 
 static NSDictionary *permissionViews;
+// Where the pointer was when each request first appeared. Hover shortcuts need
+// a deliberate move after that; see permission_keys_ready.
+static NSMutableDictionary<NSString *,NSValue *> *permissionFirstSeen;
 static BOOL permissionHoverKeysFailed;
 static NSDictionary *permission_find(NSString *token) {
     for (NSArray *requests in permissionViews.allValues)
@@ -18,7 +21,11 @@ static BOOL permission_can_answer(NSString *token) {
     NSDictionary *request = permission_find(token);
     return request && ![request[@"unavailable"] boolValue];
 }
-static NSString *permission_hint(NSString *token) {
+static NSString *permission_hint(NSString *token, BOOL moved, BOOL reviewed) {
+    if (permission_can_answer(token) && !reviewed) return moved && !permissionHoverKeysFailed ?
+        @"More below: scroll to the end to enable Yes. While hovering: N = No, C = Claude. Esc dismisses." :
+        @"More below: scroll to the end to enable Yes.";
+    if (!moved) return @"Move the pointer to turn on keyboard shortcuts.";
     if (permissionHoverKeysFailed) return permission_can_answer(token) ? @"Hover shortcuts unavailable. Click the panel to use Y, N, C or Esc." : @"Hover shortcuts unavailable. Click the panel to use C or Esc.";
     return permission_can_answer(token) ? @"While hovering: Y = Yes, N = No, C = Claude. Esc dismisses." : @"While hovering: C goes to Claude. Esc dismisses without answering.";
 }
@@ -71,8 +78,8 @@ static NSAttributedString *permission_details(NSDictionary *request, BOOL raw) {
         append(request[@"details"], [request[@"unavailable"] boolValue] ? body : code, NSColor.labelColor);
         return out;
     }
-    NSString *description = preview[@"description"];
-    if (description.length) { append(description,body,NSColor.secondaryLabelColor);append(@"\n\n",body,NSColor.labelColor); }
+    // What will run comes first. The description is written by the model and
+    // must neither push the command out of view nor pass for DevJay's own text.
     for (NSDictionary *section in preview[@"sections"]) {
         NSString *kind = section[@"kind"], *text = section[@"text"];
         NSColor *color = [kind isEqual:@"removed"] ? NSColor.systemRedColor : [kind isEqual:@"added"] ? NSColor.systemGreenColor :
@@ -81,6 +88,11 @@ static NSAttributedString *permission_details(NSDictionary *request, BOOL raw) {
         BOOL prose = [kind isEqual:@"note"] || [kind isEqual:@"warning"];
         append(text.length ? text : @"(empty text)",prose || !text.length ? body : code,color);
         append(@"\n\n",body,NSColor.labelColor);
+    }
+    NSString *description = preview[@"description"];
+    if (description.length) {
+        append(@"Claude’s description\n",label,NSColor.secondaryLabelColor);
+        append(description,body,NSColor.secondaryLabelColor);
     }
     return out;
 }
@@ -102,6 +114,9 @@ static NSAttributedString *permission_details(NSDictionary *request, BOOL raw) {
     NSTimer *feedbackTimer;
     NSButton *feedbackButton;
     NSTimeInterval outsideSince;
+    NSTimeInterval shownAt;
+    BOOL moved;    // The pointer moved on purpose after this request appeared.
+    BOOL reviewed; // The end of the request has been visible.
     BOOL sent;
 }
 - (void)closePopover;
@@ -113,6 +128,8 @@ static NSAttributedString *permission_details(NSDictionary *request, BOOL raw) {
 - (void)tick:(NSTimer *)timer;
 - (void)finishFeedback:(NSTimer *)timer;
 - (void)handlePermissionKey:(NSString *)key;
+- (void)updateHint;
+- (void)updateReviewed:(NSNotification *)notification;
 @end
 
 static DevJayPermissionPanel *permissionPanel;
@@ -130,9 +147,10 @@ static BOOL permission_is_shortcut(NSEvent *event) {
 - (BOOL)canBecomeKeyWindow { return YES; }
 - (BOOL)canBecomeMainWindow { return NO; }
 - (BOOL)needsPanelToBecomeKey { return YES; }
-- (void)dealloc { [feedbackTimer invalidate]; [hoverTimer invalidate]; [token release]; [hostKey release]; [super dealloc]; }
+- (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; [feedbackTimer invalidate]; [hoverTimer invalidate]; [token release]; [hostKey release]; [super dealloc]; }
 - (void)closePopover {
     if (self == permissionPanel) permission_stop_hover_keys();
+    [NSNotificationCenter.defaultCenter removeObserver:self name:NSViewBoundsDidChangeNotification object:nil];
     [hoverTimer invalidate]; hoverTimer = nil;
     [feedbackTimer invalidate]; feedbackTimer = nil;
     [feedbackButton.layer removeAnimationForKey:@"permission-response"];
@@ -144,9 +162,25 @@ static BOOL permission_is_shortcut(NSEvent *event) {
     [hostKey release]; hostKey = nil;
     origin = nil;
 }
+- (void)updateHint {
+    if (!sent && token) hint.stringValue = permission_hint(token,moved,reviewed);
+}
+// A long command can continue below the visible part, so Yes waits until its
+// end has been on screen. No and Claude are always available.
+- (void)updateReviewed:(NSNotification *)notification {
+    (void)notification;
+    if (sent || reviewed || !details || !detailsScroll) return;
+    [details.layoutManager ensureLayoutForTextContainer:details.textContainer];
+    [details sizeToFit];
+    if (NSMaxY(detailsScroll.documentVisibleRect) < NSMaxY(details.frame)-details.textContainerInset.height) return;
+    reviewed = YES;
+    yes.enabled = YES;
+    [self updateHint];
+}
 - (void)submit:(NSString *)decision {
     if (sent) return;
     if (!token || !permission_find(token)) { [self closePopover]; return; }
+    if ([decision isEqual:@"allow"] && !reviewed) return;
     if (([decision isEqual:@"allow"] || [decision isEqual:@"deny"]) && !permission_can_answer(token)) return;
     sent = YES;
     // Invalidate the local controls immediately, before the queue handles this.
@@ -158,7 +192,7 @@ static BOOL permission_is_shortcut(NSEvent *event) {
     if (self.keyWindow) [self resignKeyWindow];
     if (![decision isEqual:@"allow"] && ![decision isEqual:@"deny"]) { [self closePopover]; return; }
     feedbackButton = [decision isEqual:@"allow"] ? yes : no;
-    hint.stringValue = [decision isEqual:@"allow"] ? @"Yes — sent to Claude." : @"No — sent to Claude.";
+    hint.stringValue = [decision isEqual:@"allow"] ? @"Yes — answering Claude…" : @"No — answering Claude…";
     detailsToggle.enabled = NO;
     feedbackButton.wantsLayer = YES;
     feedbackButton.layer.cornerRadius = 6;
@@ -245,6 +279,22 @@ static BOOL permission_pointer_eligible(DevJayPermissionPanel *panel, NSPoint po
         (NSPointInRect(point,panel.frame) || NSPointInRect(point,panel->anchor));
 }
 
+// A request can appear under a pointer that merely rests on a card, while its
+// owner types in another app. Hover shortcuts are global, so that typing would
+// answer it. Require a real move since the request appeared, and give the panel
+// time to be seen. Until then no key is registered: typing reaches its own app.
+static const CGFloat permissionMoveDistance = 4;
+static const NSTimeInterval permissionKeyDelay = .7;
+static BOOL permission_keys_ready(DevJayPermissionPanel *panel, NSPoint point) {
+    if (!panel->moved) {
+        NSValue *seen = permissionFirstSeen[panel->token];
+        if (!seen || hypot(point.x-seen.pointValue.x,point.y-seen.pointValue.y) < permissionMoveDistance) return NO;
+        panel->moved = YES;
+        [panel updateHint];
+    }
+    return NSProcessInfo.processInfo.systemUptime-panel->shownAt >= permissionKeyDelay;
+}
+
 static void permission_unregister_hover_keys(void) {
     for (unsigned int i=0;i<8;i++) {
         if (permissionShortcutRefs[i]) UnregisterEventHotKey(permissionShortcutRefs[i]);
@@ -303,7 +353,7 @@ static void permission_sync_hover_keys(void) {
         permissionHoverKeysFailed=NO;
         return;
     }
-    if (permissionHoverKeysArmed) return;
+    if (permissionHoverKeysArmed || !permission_keys_ready(permissionPanel,NSEvent.mouseLocation)) return;
     const EventTypeSpec types[]={{kEventClassKeyboard,kEventHotKeyPressed},{kEventClassKeyboard,kEventHotKeyReleased}};
     BOOL ready=permission_shortcut_codes(permissionShortcutCodes);
     if (ready && !permissionShortcutHandler) ready=InstallEventHandler(GetApplicationEventTarget(),permission_hover_shortcut,2,types,NULL,&permissionShortcutHandler)==noErr;
@@ -320,7 +370,7 @@ static void permission_sync_hover_keys(void) {
     if (!ready) permission_unregister_hover_keys(); // Never leave a partial set.
     permissionHoverKeysArmed=YES; // Do not retry a conflict until hover reentry.
     permissionHoverKeysFailed=!ready;
-    permissionPanel->hint.stringValue=permission_hint(permissionPanel->token);
+    [permissionPanel updateHint];
 }
 
 static void permission_stop_hover_keys(void) {
@@ -398,6 +448,8 @@ static BOOL permission_show(NSWindow *parent, NSRect anchor, NSString *site, NSS
     permissionPanel->anchor = anchor;
     permissionPanel->sent = NO;
     permissionPanel->outsideSince = 0;
+    permissionPanel->shownAt = NSProcessInfo.processInfo.systemUptime;
+    permissionPanel->moved = permissionPanel->reviewed = NO;
     permissionPanel->showingRaw = NO;
     permissionSuppressedHost = [key copy]; permissionSuppressedAnchor = anchor;
     NSRect safe = NSInsetRect(screen.visibleFrame,8,8);
@@ -450,7 +502,7 @@ static BOOL permission_show(NSWindow *parent, NSRect anchor, NSString *site, NSS
         toggle.toolTip=@"Switch between the readable preview and complete original tool input.";
         permissionPanel->detailsToggle=toggle;
     }
-    NSTextField *hint=[NSTextField wrappingLabelWithString:permission_hint(permissionPanel->token)];
+    NSTextField *hint=[NSTextField wrappingLabelWithString:permission_hint(permissionPanel->token,NO,NO)];
     hint.font=[NSFont systemFontOfSize:11];hint.textColor=NSColor.secondaryLabelColor;hint.frame=NSMakeRect(16,hintY,width-32,34);
     permissionPanel->hint=hint;[content addSubview:hint];
     // The first response sits beside the originating icon, at the left edge.
@@ -466,6 +518,7 @@ static BOOL permission_show(NSWindow *parent, NSRect anchor, NSString *site, NSS
         go.nextKeyView=settings;settings.nextKeyView=go;
     } else {
         NSButton *yes=permission_shortcut_button(@"Yes",permissionPanel,@selector(chooseYes:));yes.frame=NSMakeRect(12,controlsY,80,32);
+        yes.enabled=NO; // Until the end of the request has been visible.
         yes.toolTip=@"Allow this request once. Shortcut: Y.";[content addSubview:yes];
         NSButton *no=permission_shortcut_button(@"No",permissionPanel,@selector(chooseNo:));no.frame=NSMakeRect(98,controlsY,80,32);
         no.toolTip=@"Deny this request. Shortcut: N.";[content addSubview:no];
@@ -475,6 +528,9 @@ static BOOL permission_show(NSWindow *parent, NSRect anchor, NSString *site, NSS
     }
     permissionPanel.contentView=content;
     [permissionPanel setFrame:NSMakeRect(x,y,width,height) display:YES];
+    scroll.contentView.postsBoundsChangedNotifications=YES;
+    [NSNotificationCenter.defaultCenter addObserver:permissionPanel selector:@selector(updateReviewed:) name:NSViewBoundsDidChangeNotification object:scroll.contentView];
+    [permissionPanel updateReviewed:nil];
     [permissionPanel orderFrontRegardless]; // Shortcuts work without taking keyboard focus.
     permission_start_hover_keys();
     permissionPanel->hoverTimer=[NSTimer scheduledTimerWithTimeInterval:.15 target:permissionPanel selector:@selector(tick:) userInfo:nil repeats:YES];
@@ -490,6 +546,12 @@ void devjay_update_claude_permissions(const char *json) {
     if(![parsed isKindOfClass:NSDictionary.class])parsed=@{};
     if([permissionViews isEqual:parsed])return;
     [permissionViews release];permissionViews=[parsed copy];
+    NSMutableDictionary *seen=[NSMutableDictionary dictionary];
+    for(NSArray *requests in permissionViews.allValues)for(NSDictionary *request in requests){
+        NSString *token=request[@"token"];
+        if(token)seen[token]=permissionFirstSeen[token] ?: [NSValue valueWithPoint:NSEvent.mouseLocation];
+    }
+    [permissionFirstSeen release];permissionFirstSeen=[seen retain];
     if(permissionPanel.visible&&!permissionPanel->feedbackTimer&&!permission_find(permissionPanel->token))[permissionPanel closePopover];
     if(!permissionPanel.visible && !NSPointInRect(NSEvent.mouseLocation,permissionSuppressedAnchor)){
         [permissionSuppressedHost release];permissionSuppressedHost=nil;

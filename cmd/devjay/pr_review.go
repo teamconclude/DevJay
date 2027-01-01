@@ -148,7 +148,7 @@ func resolvePRReviewAnchor(ctx context.Context, root string, s *PRReviewSnapshot
 	}
 	var hunks []BranchReviewHunk
 	if string(text) != a.Text {
-		diff, err := branchReviewTextDiff(ctx, root, text, []byte(a.Text), false)
+		diff, err := branchReviewTextDiff(ctx, text, []byte(a.Text), false)
 		if err != nil {
 			return location, nil
 		}

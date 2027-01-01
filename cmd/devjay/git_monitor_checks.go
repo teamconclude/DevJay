@@ -39,7 +39,7 @@ func pullRequestHeads(data []byte, repo string) map[int]string {
 
 // Full refreshes and lightweight checks must observe the same PR fields.
 func listOpenBranchPRs(ctx context.Context, m gitMeta) ([]byte, error) {
-	return runCommand(ctx, 15*time.Second, "gh", "pr", "list", "--repo", m.GitHubRepo, "--head", m.pullRequestBranch(),
+	return runCommand(ctx, 15*time.Second, "gh", "pr", "list", "--repo", "github.com/"+m.GitHubRepo, "--head", m.pullRequestBranch(),
 		"--state", "open", "--limit", "20", "--json", pinnedPRFields+",statusCheckRollup,mergeable")
 }
 

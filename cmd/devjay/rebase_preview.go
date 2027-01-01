@@ -110,11 +110,11 @@ func runRebaseTrialFrom(ctx context.Context, path string, prBase pullRequestBase
 	}
 	// Fetch only the destination into the disposable repository. Normal global
 	// credential helpers remain available for this network-only command.
-	ssh, sshErr := effectiveSSH(ctx, path)
+	ssh, policy, sshErr := effectiveSSH(ctx, path)
 	if sshErr != nil {
 		return result
 	}
-	if _, err := runCommandWithEnv(ctx, actionCommandSlots, 30*time.Second, []string{"GIT_SSH_COMMAND=" + ssh}, "git", "-C", tmp, "-c", "core.hooksPath=/dev/null", "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance", "--refmap=", "--", remote, "+refs/heads/"+m.BaseBranch+":refs/remotes/preview/base"); err != nil {
+	if _, err := runCommandWithEnv(withoutConfiguredHooks(ctx, policy.hooks), actionCommandSlots, 60*time.Second, []string{"GIT_SSH_COMMAND=" + ssh}, "git", "-C", tmp, "-c", "core.hooksPath=/dev/null", "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance", "--refmap=", "--", remote, "+refs/heads/"+m.BaseBranch+":refs/remotes/preview/base"); err != nil {
 		result.Message = "Could not fetch the latest base branch. Check network access and authentication, then try again."
 		return result
 	}
@@ -130,7 +130,18 @@ func runRebaseTrialFrom(ctx context.Context, path string, prBase pullRequestBase
 	if _, err := trial("checkout", "--quiet", "--detach", sourceHead); err != nil {
 		return result
 	}
-	_, rebaseErr := trial("rebase", "--rebase-merges", "--no-autostash", "--no-update-refs", "--no-gpg-sign", result.TargetHead)
+	dropped, err := commitsDroppedFromBase(ctx, path, m.BaseRef, sourceHead, result.TargetHead, trial)
+	if err != nil {
+		return result
+	}
+	if dropped != "" {
+		result.Message = m.BaseBranch + " was rewritten after this branch was started from it. Rebasing would bring back changes that the rewrite removed. Rebase only your own commits manually, such as with git rebase --onto." + manualPublish
+		return result
+	}
+	// By default a rebase skips every commit whose patch ever appeared in the
+	// base, even if the base reverted it later, and that work would disappear.
+	// Replay them all: one is dropped only when the base's files already have it.
+	_, rebaseErr := trial("rebase", "--rebase-merges", "--reapply-cherry-picks", "--empty=drop", "--no-autostash", "--no-update-refs", "--no-gpg-sign", result.TargetHead)
 	if ctx.Err() != nil || errors.Is(rebaseErr, context.DeadlineExceeded) || errors.Is(rebaseErr, context.Canceled) {
 		return result
 	}

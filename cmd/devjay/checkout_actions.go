@@ -17,6 +17,7 @@ type ActionRequest struct {
 	syncedReturnKey      string          // Captured by the In sync menu and retained when toggling deletion.
 	pinnedPR             *branchPR       // Supplied only by the card menu or its existing confirmation.
 	prBase               pullRequestBase // Set by the manager from its current Site state.
+	baseUnverified       bool            // Likewise: GitHub never confirmed which base applies.
 	preferredMergeMethod string          // Manager preference, used only when no method is explicitly selected.
 
 	Anchor       *cardAnchor `json:"anchor,omitempty"`
@@ -50,6 +51,8 @@ type CheckoutPlan struct {
 	TargetHead                                                         string    `json:"targetHead"`
 	DeleteBranch                                                       bool      `json:"deleteBranch"`
 	ReplaceDefault                                                     bool      `json:"replaceDefault,omitempty"`
+	SkipsPrePush                                                       bool      `json:"skipsPrePush,omitempty"`
+	BaseUnverified                                                     bool      `json:"baseUnverified,omitempty"`
 	Expires                                                            time.Time `json:"expires"`
 	path, remote, remoteURL, remoteRef, trackingRef, targetLocalHead   string
 	gitDir                                                             string
@@ -91,10 +94,22 @@ func actionGit(ctx context.Context, path string, args ...string) ([]byte, error)
 	// Hooks and recursive submodule changes are excluded from these narrow actions.
 	prefix := []string{"-C", path, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false"}
 	if isNetworkGit(args) {
-		return networkGit(ctx, actionCommandSlots, 45*time.Second, path, append(prefix[2:], args...)...)
+		timeout := 45 * time.Second
+		if verb := gitVerb(args); verb == "fetch" || verb == "push" {
+			timeout = transferTimeout
+		}
+		return networkGit(ctx, actionCommandSlots, timeout, path, append(prefix[2:], args...)...)
 	}
 	// Once a local mutation starts, let Git finish and clean up its locks.
-	return runCommandWithSlots(context.WithoutCancel(ctx), actionCommandSlots, 0, "git", append(prefix, args...)...)
+	ctx = context.WithoutCancel(ctx)
+	policy, err := readGitPolicy(ctx, path)
+	if err == nil {
+		err = policy.err()
+	}
+	if err != nil {
+		return nil, err
+	}
+	return runCommandWithSlots(withoutConfiguredHooks(ctx, policy.hooks), actionCommandSlots, 0, "git", append(prefix, args...)...)
 }
 
 func cleanCheckout(ctx context.Context, path string) (GitStatus, gitMeta, error) {
@@ -131,11 +146,12 @@ func inspectActionCheckout(ctx context.Context, path string, prBase pullRequestB
 		reject  func(string) bool
 		message string
 	}{
-		{[]string{"ls-files", "--stage", "-z"}, func(entry string) bool { return strings.HasPrefix(entry, "160000 ") }, "This checkout contains submodules. Update it manually."},
-		{[]string{"ls-files", "-v", "-z"}, func(entry string) bool {
+		{[]string{"ls-files", "--stage", "-z", "--", ":/"}, func(entry string) bool { return strings.HasPrefix(entry, "160000 ") }, "This checkout contains submodules. Update it manually."},
+		{[]string{"ls-files", "-v", "-z", "--", ":/"}, func(entry string) bool {
 			return len(entry) > 0 && (entry[0] == 'S' || (entry[0] >= 'a' && entry[0] <= 'z'))
 		}, "The index hides files with skip-worktree or assume-unchanged. Handle this checkout manually."},
 	} {
+		// A Site may be a subfolder, while actions change the whole checkout.
 		records := &gitRecordCheck{reject: check.reject}
 		_, err := runCommandOutput(ctx, commandSlots, 30*time.Second, nil, records, "git", append([]string{"-C", path}, check.args...)...)
 		if err != nil || len(records.pending) != 0 {
@@ -171,6 +187,12 @@ func branchInOtherWorktree(ctx context.Context, path, branch string) bool {
 		if item == "branch refs/heads/"+branch && current != root {
 			return true
 		}
+		if item == "detached" && current != root {
+			gitDir := gitString(ctx, current, "rev-parse", "--absolute-git-dir")
+			if gitDir != "" && worktreeHoldsBranch(gitDir, branch) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -193,6 +215,7 @@ func prepareCheckoutAction(ctx context.Context, path string, req ActionRequest, 
 	}
 	p := &CheckoutPlan{ID: hex.EncodeToString(b), Kind: req.Kind, Branch: m.Branch, Head: m.OID, path: path, Expires: time.Now().Add(5 * time.Minute)}
 	p.branchGeneration, p.prBase = m.BranchGeneration, m.prBase
+	p.BaseUnverified = req.baseUnverified && usesComparisonBase(req.Kind)
 	p.upstreamRef, p.upstreamRemote, p.upstreamMerge = m.Ref, m.Remote, m.Merge
 	p.gitDir = gitString(ctx, path, "rev-parse", "--absolute-git-dir")
 	p.gitDirInfo, err = os.Stat(p.gitDir)
@@ -272,6 +295,9 @@ func prepareCheckoutAction(ctx context.Context, path string, req ActionRequest, 
 	}
 	if isPushAction(p.Kind) {
 		if err := validatePushDestination(ctx, p); err != nil {
+			return nil, err
+		}
+		if err := inspectPrePush(ctx, p); err != nil {
 			return nil, err
 		}
 	}
@@ -381,6 +407,11 @@ func validateCheckoutPlan(ctx context.Context, p *CheckoutPlan, checkRemote bool
 	if m.Branch != p.Branch || m.OID != p.Head || m.BranchGeneration != p.branchGeneration {
 		return errors.New("The checkout changed since confirmation was prepared. Review the action again.")
 	}
+	if checkRemote {
+		if err := verifyPullRequestBase(ctx, p, m); err != nil {
+			return err
+		}
+	}
 	if p.Kind == "switch" {
 		return validateBranchSwitch(ctx, p, checkRemote)
 	}
@@ -469,8 +500,7 @@ func validateCheckoutPlan(ctx context.Context, p *CheckoutPlan, checkRemote bool
 
 func remoteBranchAt(ctx context.Context, path, remote, ref, head string) bool {
 	out, err := actionGit(ctx, path, "ls-remote", "--exit-code", "--heads", "--", remote, ref)
-	fields := strings.Fields(string(out))
-	return err == nil && len(fields) == 2 && fields[0] == head && fields[1] == ref
+	return err == nil && head != "" && listedRemoteHead(out, ref) == head
 }
 
 func applyCheckoutAction(ctx context.Context, p *CheckoutPlan) (result CheckoutAction) {
@@ -596,10 +626,7 @@ func applyCheckoutAction(ctx context.Context, p *CheckoutPlan) (result CheckoutA
 			if _, err := actionGit(ctx, p.path, "update-ref", "-m", "DevJay: apply checked rebase", "refs/heads/"+p.Branch, check.NewHead, p.Head); err != nil {
 				return errors.New("The branch changed during the operation. The checkout is detached; your original commits remain in the recovery reference. Finish manually.")
 			}
-			if _, err := actionGit(ctx, p.path, "switch", "--no-guess", "--no-overwrite-ignore", "--no-recurse-submodules", "--", p.Branch); err != nil {
-				return errors.New("The branch was rebased, but could not be reattached. The checkout is detached; switch to the branch manually.")
-			}
-			return nil
+			return reattachBranch(ctx, p, p.Branch, check.NewHead, "The branch was rebased, but could not be reattached. The checkout is detached; switch to the branch manually.")
 		})
 		if check.Status != "applied" {
 			result.Files = check.Files
@@ -655,7 +682,7 @@ func applyCheckoutAction(ctx context.Context, p *CheckoutPlan) (result CheckoutA
 			return fail(errors.New("Could not switch safely to the target branch. Local work was not discarded; inspect the checkout before retrying."))
 		}
 		if p.targetLocalHead == "" {
-			if _, err := actionGit(ctx, p.path, "branch", "--set-upstream-to="+strings.TrimPrefix(p.trackingRef, "refs/remotes/"), "--", p.Target); err != nil {
+			if _, err := actionGit(ctx, p.path, "branch", "--set-upstream-to="+p.trackingRef, "--", p.Target); err != nil {
 				return fail(errors.New("The target branch was created and checked out, but tracking could not be configured. Set its upstream manually. The old branch was kept."))
 			}
 		}

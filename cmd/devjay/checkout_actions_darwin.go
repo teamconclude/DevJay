@@ -90,7 +90,7 @@ func (m *siteManager) prepareAction(req ActionRequest, r *siteRuntime, parent *a
 	d.cancel = cancel
 	generation := d.generation
 	merged := r.Git.MergedPR
-	req.prBase = r.Git.prBase
+	req.prBase, req.baseUnverified = r.Git.prBase, r.Git.baseUnverified
 	d.action = &CheckoutAction{SiteID: req.SiteID, Kind: req.Kind, Target: req.TargetBranch, Status: "preparing", Message: "Checking the checkout and fetching the remote…"}
 	if d.ready {
 		showSuggestionsWindow(d.window, d.parent, d.anchor)

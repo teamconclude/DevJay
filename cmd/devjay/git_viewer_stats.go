@@ -68,7 +68,7 @@ func populateViewStats(ctx context.Context, v *GitView) {
 		groups = []string{"Staged", "Unstaged"}
 	}
 	for _, group := range groups {
-		args := []string{"diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z", "--find-renames"}
+		args := []string{"diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--numstat", "-z", "--find-renames"}
 		if v.IgnoreWhitespace {
 			args = append(args, "--ignore-all-space")
 		}

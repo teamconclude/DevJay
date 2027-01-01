@@ -3,6 +3,8 @@ import { syntaxLines } from './syntax-highlight.js';
 import { filterSearchRows, appendSearchSyntax } from './diff-search.js';
 import { defaultReviewIgnorePatterns, reviewIgnoreMatchers, reviewFileIgnored, ignorePatternsStorageKey, storedIgnorePatterns, saveIgnorePatterns } from './file-ignore.js';
 import { storedViewPreference, saveViewPreference, diffLayoutPreference, diffLayouts } from './view-preferences.js';
+const diffRowLimit = 5000;
+
 // Diff contents are always text nodes, never HTML. Line numbers remain aligned
 // with unified hunks; combined conflict hunks are displayed verbatim.
 export function diffRows(text) {
@@ -390,6 +392,7 @@ export function mountGitViewer(root, request, suggestions, openBranches) {
   const note=el('p','git-diff-note');
   const diff=el('div','git-diff');diff.tabIndex=0;diff.setAttribute('aria-label','File diff');
   let layout=storedViewPreference(diffLayoutPreference,diffLayouts)||'unified',difference=-1,model=null,changeNodes=[],fileRows=[];
+  let diffPage=0,diffPageKey='',changePages=new Map(); // Pages exist only for very long diffs.
   const diffToolbar=el('div','git-diff-toolbar');diffToolbar.setAttribute('aria-label','Diff navigation');
   const differenceStatus=el('span','git-diff-position'),fileStatus=el('span','git-file-position');
   differenceStatus.setAttribute('aria-live','polite');
@@ -425,7 +428,7 @@ export function mountGitViewer(root, request, suggestions, openBranches) {
   }
   function closeFind(){findBar.hidden=true;findInput.value='';refreshFind();diff.focus({preventScroll:true});}
   findInput.oninput=refreshFind;
-  const visibleDifferences=()=>changeNodes.flatMap((node,index)=>node?[index]:[]);
+  const visibleDifferences=()=>changePages.size?[...changePages.keys()]:changeNodes.flatMap((node,index)=>node?[index]:[]);
   const sides=el('div','git-diff-sides'),beforeLabel=el('span',''),afterLabel=el('span','');sides.append(beforeLabel,afterLabel);
   function placeFiles(){
     const inSidebar=state?.kind==='edits'||layout==='split';
@@ -454,12 +457,16 @@ export function mountGitViewer(root, request, suggestions, openBranches) {
       node.classList.toggle('selected',selected);node.setAttribute('aria-pressed',String(selected));
     }
   }
+  function showDifference(){
+    const page=changePages.get(difference);
+    if(page!==undefined&&page!==diffPage){const wanted=difference;diffPage=page;paintDiff(state);difference=wanted;markDifference();updateDiffControls();}
+    changeNodes[difference]?.scrollIntoView({block:'center',inline:'nearest'});
+  }
   function moveDifference(direction){
     if(!state||state.loading)return;
     const visible=visibleDifferences(),next=(direction<0?visible.reverse():visible).find(index=>direction<0?index<difference:index>difference);
     if(next!==undefined){
-      difference=next;markDifference();updateDiffControls();
-      changeNodes[difference]?.scrollIntoView({block:'center',inline:'nearest'});
+      difference=next;markDifference();updateDiffControls();showDifference();
       return;
     }
     // Open the adjacent file at its nearest difference. Files without text
@@ -479,8 +486,10 @@ export function mountGitViewer(root, request, suggestions, openBranches) {
   function setLayout(next){
     if(!state||state.loading)return false;
     if(next===layout)return true;
+    const selected=difference;
     layout=next;placeFiles();paintDiff(state);
-    changeNodes[difference]?.scrollIntoView({block:'center',inline:'nearest'});
+    if(changePages.has(selected))difference=selected;
+    showDifference();
     return true;
   }
   function appendInline(code,text,tokens,query,ranges,budget){
@@ -509,7 +518,19 @@ export function mountGitViewer(root, request, suggestions, openBranches) {
       return ['context','add','delete'].includes(row.kind)?[row.line.slice(1)]:model?.supported===false?[row.line||'']:[];
     });
     findStatus.textContent=query?(search.matchingRows?`${search.matchingRows} matching ${search.matchingRows===1?'line':'lines'}`:'No matches'):'Search current diff';
-    for(const row of search.rows){
+    // One huge generated file must not freeze the window. Show it in pages.
+    const pageCount=Math.max(1,Math.ceil(search.rows.length/diffRowLimit)),pageKey=JSON.stringify([v.siteID,v.kind,v.commit,v.parent,file?.path,file?.group,split,query]);
+    if(pageKey!==diffPageKey){diffPageKey=pageKey;diffPage=0;}
+    diffPage=Math.max(0,Math.min(diffPage,pageCount-1));
+    changePages=new Map();
+    if(pageCount>1){
+      search.rows.forEach((row,index)=>{if(row.change!==undefined&&!changePages.has(row.change))changePages.set(row.change,Math.floor(index/diffRowLimit));});
+      const paging=el('div','br-row-paging'),previous=el('button','','↑ Previous lines'),next=el('button','','Next lines ↓');
+      const turn=step=>()=>{diffPage+=step;paintDiff(state);diff.scrollTop=0;};
+      previous.type=next.type='button';previous.disabled=!diffPage;next.disabled=diffPage>=pageCount-1;previous.onclick=turn(-1);next.onclick=turn(1);
+      paging.append(previous,el('span','',`Rows ${diffPage*diffRowLimit+1}–${Math.min(search.rows.length,(diffPage+1)*diffRowLimit)} of ${search.rows.length}`),next);fragment.append(paging);
+    }
+    for(const row of search.rows.slice(diffPage*diffRowLimit,(diffPage+1)*diffRowLimit)){
       if(row.kind==='search-gap'){fragment.append(el('div','diff-search-gap',`… ${row.count} lines hidden …`));continue;}
       // File paths and revision labels are already visible above the panes.
       // Keep meaningful metadata (renames, modes, binary notices) in the diff.
@@ -543,7 +564,7 @@ export function mountGitViewer(root, request, suggestions, openBranches) {
     }
     if(query&&!search.matchingRows)fragment.append(el('p','diff-search-empty','No matches in this diff.'));
     diff.replaceChildren(fragment);
-    if(!changeNodes[difference])difference=visibleDifferences()[0]??-1;
+    if(!changeNodes[difference])difference=changeNodes.findIndex(Boolean);
     markDifference();updateDiffControls();
   }
   function updateDiffLabels(v){
@@ -634,7 +655,7 @@ export function mountGitViewer(root, request, suggestions, openBranches) {
       commitList.replaceChildren();fileList.replaceChildren();commitDetail.replaceChildren();diff.replaceChildren();
       commitList.removeAttribute('aria-activedescendant');fileList.removeAttribute('aria-activedescendant');
       renderedState=null;renderedVersion=null;commitRowsKey=null;fileRowsKey=null;
-      model=null;fileRows=[];changeNodes=[];difference=-1;sides.hidden=true;updateDiffControls();
+      model=null;fileRows=[];changeNodes=[];changePages=new Map();difference=-1;sides.hidden=true;updateDiffControls();
       diffTitle.textContent='';note.hidden=true;fileHeading.textContent='Files';
       previous.disabled=true;next.disabled=true;pageLabel.textContent='';
     }
@@ -840,7 +861,7 @@ export function mountGitViewer(root, request, suggestions, openBranches) {
       const visible=visibleDifferences();
       difference=(edge.edge==='last'?visible.at(-1):visible[0])??-1;
       markDifference();updateDiffControls();
-      changeNodes[difference]?.scrollIntoView({block:'center',inline:'nearest'});
+      showDifference();
     }
     const queued=queuedListItem;requestedListItem=null;queuedListItem=null;
     // Use the completed read's version; discard queued rows replaced by a

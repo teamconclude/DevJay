@@ -733,3 +733,43 @@ test('failed cancellation leaves an update paused and available for an explicit 
   classNode(root,'suggestion-primary').onclick();assert.deepEqual(calls,[['action-confirm','update-token']]);
  } finally {globalThis.document=previous;}
 });
+
+test('review: reload after Escape keeps fast-forward paused', t => withDocument(() => {
+  t.mock.timers.enable({apis:['setTimeout','Date'], now:1000});
+  const events = [];
+  const mount = () => mountSuggestedActions(new Element('root'), () => {}, (...args) => events.push(args));
+  const ready = updateState('paused');
+  const first = mount();
+  first(ready);
+  first.escape();
+  first.dispose();
+  const second = mount();
+  second(ready);
+  t.mock.timers.tick(5001);
+  assert.deepEqual(events.filter(([op]) => op === 'action-confirm'), []);
+  second.dispose();
+}));
+
+test('a reloaded page does not restart a stopped update countdown',t=>withDocument(()=>{
+ t.mock.timers.enable({apis:['setTimeout','Date'],now:1000});
+ const previous=Object.getOwnPropertyDescriptor(globalThis,'sessionStorage'),stored=new Map();
+ Object.defineProperty(globalThis,'sessionStorage',{configurable:true,value:{getItem:k=>stored.get(k)??null,setItem:(k,v)=>stored.set(k,v)}});
+ try{
+  const calls=[],mount=()=>mountSuggestedActions(new Element('root'),()=>{},(...args)=>{calls.push(args);return true;});
+  const first=mount();first(updateState('reloaded'));first.escape();first.dispose();
+  const second=mount();second(updateState('reloaded'));t.mock.timers.tick(20000);assert.deepEqual(calls,[]);
+  second(updateState('next plan'));t.mock.timers.tick(5001);assert.deepEqual(calls,[['action-confirm','next plan']]);second.dispose();
+ }finally{previous?Object.defineProperty(globalThis,'sessionStorage',previous):delete globalThis.sessionStorage;}
+}));
+
+test('confirmations disclose force pushes, skipped hooks and an unverified base',()=>withDocument(()=>{
+ const shown=(kind,patch)=>{
+  const root=new Element('root'),render=mountSuggestedActions(root,()=>{},()=>true);
+  const plan={id:'p',kind,branch:'feature',target:'origin/feature',publishBase:'main',head:'head12345',targetHead:'target123',commits:1,...patch};
+  render({...branchState(),action:{siteID:'site',kind,status:'ready',plan}});const text=nodes(root).map(n=>n.textContent).join('\n');render.dispose();return text;
+ };
+ for(const kind of ['publish','rebase-push'])assert.match(shown(kind,{}),/force push/);
+ assert.doesNotMatch(shown('push',{}),/pre-push hook|GitHub could not be checked/);
+ for(const kind of ['push','publish','rebase-push'])assert.match(shown(kind,{skipsPrePush:true}),/pre-push hook/);
+ assert.match(shown('rebase-push',{baseUnverified:true}),/GitHub could not be checked/);
+}));

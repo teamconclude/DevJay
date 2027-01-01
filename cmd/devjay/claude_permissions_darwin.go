@@ -123,7 +123,7 @@ func (m *siteManager) permissionViews() map[string][]claudePermissionView {
 		if r.Preview != nil {
 			title = r.Preview.Title + " · " + filepath.Base(r.Process.Cwd)
 		}
-		views[key] = append(views[key], claudePermissionView{Preview: r.Preview, SiteID: site, BundleID: bundle, Token: r.Token, Title: title, Details: safePermissionText(r.Details), Session: r.Session})
+		views[key] = append(views[key], claudePermissionView{Preview: r.Preview, SiteID: site, BundleID: bundle, Token: r.Token, Title: safePermissionText(title), Details: safePermissionText(r.Details), Session: r.Session})
 	}
 	// A waiting indicator is not a captured permission request. Give those
 	// hosts an explanatory panel, with navigation but never Yes/No controls.
@@ -191,19 +191,44 @@ func withClaudePermissions(apps []DevelopmentApp, site string, views map[string]
 	return out
 }
 
-// Once discovery has completed, do not hold a prompt we cannot offer on a card.
+// A reading that is about to finish may still find the owner; a stuck one may
+// not hold Claude's own prompt back.
+const claudePermissionMappingTime = 5 * time.Second
+const claudePermissionMappingLimit = 15 * time.Second
+
+func (m *siteManager) nextClaudePermissionRelease(now time.Time) (due time.Time) {
+	for _, r := range m.claudePermissions.list() {
+		for _, limit := range []time.Duration{claudePermissionMappingTime, claudePermissionMappingLimit} {
+			if at := r.Created.Add(limit); at.After(now) {
+				due = earlierDeadline(due, at)
+			}
+		}
+	}
+	return due
+}
+
+// Do not hold a prompt we cannot offer on a card. This also runs without any
+// Site window, when no discovery would ever complete.
 func (m *siteManager) releaseUnmappedClaudePermissions() {
+	requests := m.claudePermissions.list()
+	if len(requests) == 0 {
+		return
+	}
+	limit := claudePermissionMappingTime
+	if m.developmentApps.hasWindows() && (m.developmentApps.inFlight || m.developmentApps.dirty) {
+		limit = claudePermissionMappingLimit
+	}
 	visible := map[string]bool{}
 	for _, requests := range m.permissionViews() {
 		for _, r := range requests {
 			visible[r.Token] = true
 		}
 	}
-	for _, r := range m.claudePermissions.list() {
+	for _, r := range requests {
 		// On relaunch, hook helpers can reconnect before the Site windows and
 		// their host inventory are ready. Let startup settle before returning
 		// an unmapped request; later normal discovery checks still release it.
-		if !visible[r.Token] && time.Since(r.Created) >= 5*time.Second {
+		if !visible[r.Token] && time.Since(r.Created) >= limit {
 			m.claudePermissions.decide(r.Token, "fallback")
 		}
 	}

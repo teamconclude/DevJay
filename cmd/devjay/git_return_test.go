@@ -67,7 +67,7 @@ func TestSyncedReturnWithoutPR(t *testing.T) {
  if test "$DEVJAY_TEST_RETURN_SCENARIO" = "default changed after switch"; then
    exec "$DEVJAY_TEST_GIT" -C "$2" symbolic-ref refs/remotes/team/HEAD refs/remotes/team/feature
  fi
- exec "$DEVJAY_TEST_GIT" -C "$DEVJAY_TEST_SOURCE_REMOTE" update-ref -d refs/heads/feature
+ exec "$DEVJAY_TEST_GIT" --git-dir="$DEVJAY_TEST_SOURCE_REMOTE" update-ref -d refs/heads/feature
 fi; done`)
 			}
 			result := applyCheckoutAction(ctx, plan)

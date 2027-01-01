@@ -2,7 +2,7 @@
 export function createBridge(send, report, timeout = 10000) {
   const pending = new Map();
   const documentID = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
-  let sequence = 0;
+  let sequence = 0, failed = '';
   function reply({requestID, error}) {
     pending.get(requestID)?.(error);
   }
@@ -22,9 +22,12 @@ export function createBridge(send, report, timeout = 10000) {
           .then(() => { if (!acknowledged) resolve(); }, reject);
       });
       await completion;
-      report('', false);
+      // Automatic events succeed all the time. Only the user's next action, or the
+      // failed request itself, may clear an error before it has been read.
+      if (acknowledged || !failed || failed === name) { failed = ''; report('', false); }
       return true;
     } catch (error) {
+      failed = name;
       report(error?.message || 'Could not complete the request. Try again.', true);
       return false;
     } finally {

@@ -23,7 +23,7 @@ func updateArchitecture() string {
 }
 
 func (m *siteManager) startUpdater() {
-	m.updater = &appUpdater{client: updateHTTPClient(), bundle: updaterBundle(), version: buildVersion}
+	m.updater = &appUpdater{client: updateHTTPClient(), bundle: updaterBundle(), version: buildVersion, installedTeam: signingTeam}
 	if buildChannel == "development" || buildVersion == "0.0.0" {
 		m.updateStatus = UpdateStatus{State: "disabled", Message: "Development build — updates are disabled"}
 		return
@@ -113,7 +113,7 @@ func (m *siteManager) installUpdate() {
 		var log *os.File
 		log, err = os.OpenFile(filepath.Join(dir, "install.log"), os.O_CREATE|os.O_WRONLY, 0600)
 		if err == nil {
-			cmd := exec.Command("/bin/bash", helper, updatePID(), m.updater.bundle, dir, m.updateStatus.Version)
+			cmd := exec.Command("/bin/bash", helper, updatePID(), m.updater.bundle, dir, m.updateStatus.Version, m.updater.team)
 			cmd.Stdout = log
 			cmd.Stderr = log
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}

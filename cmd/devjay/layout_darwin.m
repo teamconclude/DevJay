@@ -111,6 +111,7 @@ static void recover_window(NSWindow *window, NSArray<NSScreen *> *screens) {
 @public
     NSWindow *window;
     BOOL adjusting;
+    BOOL restorePending; // Displays changed before the saved desktop was restored.
     BOOL restoreFailed;
     NSString *desiredSpace;
     NSString *failedLaunchSpace;
@@ -212,7 +213,10 @@ static void recover_window(NSWindow *window, NSArray<NSScreen *> *screens) {
     }
 }
 - (void)checkLayouts {
-    if (!sleepReasons) for (DevJayLayoutObserver *observer in observers.allObjects) [observer save];
+    if (!sleepReasons) for (DevJayLayoutObserver *observer in observers.allObjects) {
+        if (observer->restorePending) [observer restoreDesktop];
+        else [observer save];
+    }
     [self updateTimer];
 }
 - (void)dealloc {
@@ -278,8 +282,15 @@ static void recover_window(NSWindow *window, NSArray<NSScreen *> *screens) {
     }
 }
 - (void)restoreDesktop {
-    if (!window || profileLayoutPaused ||
-        (profileDisplaySignature && ![profileDisplaySignature isEqual:display_signature()])) return;
+    if (!window) return;
+    if (profileLayoutPaused || (profileDisplaySignature && ![profileDisplaySignature isEqual:display_signature()])) {
+        // Nothing is saved until this completes, so retry with the next check.
+        restorePending = YES;
+        if (!layoutMonitor) layoutMonitor = [DevJayLayoutMonitor new];
+        [layoutMonitor add:self];
+        return;
+    }
+    restorePending = NO;
     if (desiredSpace.length && !(window.collectionBehavior & NSWindowCollectionBehaviorCanJoinAllSpaces)) {
         if (![dp_window_space(window) isEqual:desiredSpace]) dp_move_to_space(window, desiredSpace);
     }

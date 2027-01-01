@@ -97,8 +97,18 @@ func editClaudeHookSettings(data []byte, command string, enabled bool) ([]byte, 
 	} else {
 		delete(root, "hooks")
 	}
-	result, err := json.MarshalIndent(root, "", "  ")
-	return append(result, '\n'), present, err
+	result, err := marshalClaudeSettings(root)
+	return result, present, err
+}
+
+// Hook commands often contain <, > and &. Keep them readable for their owner.
+func marshalClaudeSettings(root map[string]any) ([]byte, error) {
+	var out bytes.Buffer
+	encoder := json.NewEncoder(&out)
+	encoder.SetEscapeHTML(false)
+	encoder.SetIndent("", "  ")
+	err := encoder.Encode(root)
+	return out.Bytes(), err
 }
 func readClaudeHookSettings(path string) ([]byte, error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
@@ -125,8 +135,17 @@ func claudeHookEnabled(path, command string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	// Claude runs no hooks at all with this setting, whatever is installed.
+	var global struct {
+		Disabled bool `json:"disableAllHooks"`
+	}
+	if len(bytes.TrimSpace(data)) > 0 {
+		if err := json.Unmarshal(data, &global); err != nil {
+			return false, err
+		}
+	}
 	_, present, err := editClaudeHookSettings(data, command, false)
-	return present, err
+	return present && !global.Disabled, err
 }
 func setClaudeHookSettings(path, command string, enabled bool) error {
 	parent := filepath.Dir(path)
@@ -212,11 +231,11 @@ func migrateClaudeHookSettings(path, command string) error {
 	if !changed {
 		return nil
 	}
-	next, err := json.MarshalIndent(root, "", "  ")
+	next, err := marshalClaudeSettings(root)
 	if err != nil {
 		return err
 	}
-	return writeClaudeHookSettings(path, data, append(next, '\n'))
+	return writeClaudeHookSettings(path, data, next)
 }
 
 func writeClaudeHookSettings(path string, data, next []byte) error {
@@ -253,6 +272,13 @@ func writeClaudeHookSettings(path string, data, next []byte) error {
 		return err
 	}
 	defer os.Remove(temp.Name())
+	// CreateTemp is always private. Keep the permissions the owner chose.
+	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+		if err := temp.Chmod(info.Mode().Perm()); err != nil {
+			temp.Close()
+			return err
+		}
+	}
 	if _, err = temp.Write(next); err != nil {
 		temp.Close()
 		return err

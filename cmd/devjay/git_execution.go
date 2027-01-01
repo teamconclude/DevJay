@@ -17,18 +17,22 @@ func nonInteractiveSSH(command string) string {
 	if command == "" {
 		command = "/usr/bin/ssh"
 	}
-	return command + " -oBatchMode=yes -oStrictHostKeyChecking=yes"
+	// Keepalives end a stalled connection, so transfers can have a long limit.
+	return command + " -oBatchMode=yes -oStrictHostKeyChecking=yes -oConnectTimeout=20 -oServerAliveInterval=15 -oServerAliveCountMax=3"
 }
 
-func effectiveSSH(ctx context.Context, path string) (string, error) {
+func effectiveSSH(ctx context.Context, path string) (string, gitPolicy, error) {
+	policy, err := readGitPolicy(ctx, path)
+	if err == nil {
+		err = policy.err()
+	}
+	if err != nil {
+		return "", policy, err
+	}
 	if command := os.Getenv("GIT_SSH_COMMAND"); command != "" {
-		return nonInteractiveSSH(command), nil
+		return nonInteractiveSSH(command), policy, nil
 	}
-	out, err := git(ctx, path, "config", "--get", "core.sshCommand")
-	if err != nil && !exitedWith(err, 1) {
-		return "", err
-	}
-	return nonInteractiveSSH(strings.TrimSpace(string(out))), nil
+	return nonInteractiveSSH(strings.TrimSpace(policy.ssh)), policy, nil
 }
 
 func gitVerb(args []string) string {
@@ -49,17 +53,23 @@ func isNetworkGit(args []string) bool {
 // a command slot, and allow cancellation while waiting for either resource.
 var fetchLocks sync.Map
 
+// Downloads and uploads restart from zero when interrupted, so they get a limit
+// that large repositories can meet. Stalled connections end much sooner.
+const transferTimeout = 10 * time.Minute
+
 func networkGit(ctx context.Context, slots chan struct{}, timeout time.Duration, path string, args ...string) ([]byte, error) {
-	ssh, err := effectiveSSH(ctx, path)
+	ssh, policy, err := effectiveSSH(ctx, path)
 	if err != nil {
 		return nil, err
 	}
+	packs, before := "", []string(nil)
 	if gitVerb(args) == "fetch" {
 		common, err := git(ctx, path, "rev-parse", "--path-format=absolute", "--git-common-dir")
 		if err != nil {
 			return nil, err
 		}
-		value, _ := fetchLocks.LoadOrStore(strings.TrimSpace(string(common)), make(chan struct{}, 1))
+		directory := strings.TrimSuffix(string(common), "\n")
+		value, _ := fetchLocks.LoadOrStore(directory, make(chan struct{}, 1))
 		lock := value.(chan struct{})
 		select {
 		case lock <- struct{}{}:
@@ -67,9 +77,15 @@ func networkGit(ctx context.Context, slots chan struct{}, timeout time.Duration,
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
+		packs = filepath.Join(directory, "objects", "pack")
+		before = partialPacks(packs)
 	}
-	prefix := []string{"-C", path, "-c", "core.hooksPath=/dev/null"}
-	return runCommandWithEnv(ctx, slots, timeout, []string{"GIT_SSH_COMMAND=" + ssh}, "git", append(prefix, args...)...)
+	prefix := []string{"-C", path, "-c", "core.hooksPath=/dev/null", "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=45"}
+	out, err := runCommandWithEnv(withoutConfiguredHooks(ctx, policy.hooks), slots, timeout, []string{"GIT_SSH_COMMAND=" + ssh}, "git", append(prefix, args...)...)
+	if err != nil && packs != "" {
+		removeAbandonedPacks(ctx, packs, before)
+	}
+	return out, err
 }
 
 func isSSHRemote(remote string) bool {

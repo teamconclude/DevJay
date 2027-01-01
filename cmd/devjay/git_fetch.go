@@ -32,14 +32,14 @@ func fetchTrackingRef(ctx context.Context, path, remote, source, destination str
 		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if head, err := refHead(cleanup, path, temporary); err == nil && head != "" {
-			_, _ = git(cleanup, path, "-c", "core.hooksPath=/dev/null", "update-ref", "--no-deref", "-d", temporary, head)
+			_, _ = updateRef(cleanup, path, "--no-deref", "-d", temporary, head)
 		}
 	}()
-	slots, timeout := remoteCommandSlots, 25*time.Second
+	slots := fetchCommandSlots
 	if action {
-		slots, timeout = actionCommandSlots, 45*time.Second
+		slots = actionCommandSlots
 	}
-	out, err := networkGit(ctx, slots, timeout, path, "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance", "--refmap=", "--", remote, "+"+source+":"+temporary)
+	out, err := networkGit(ctx, slots, transferTimeout, path, "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance", "--refmap=", "--", remote, "+"+source+":"+temporary)
 	if err != nil {
 		return out, err
 	}
@@ -59,5 +59,5 @@ func publishTrackingRef(ctx context.Context, path, ref, head, old, message strin
 	}
 	// --no-deref is essential even after checking: an external Git client may
 	// replace the ref between these commands. Never write through that ref.
-	return git(ctx, path, "-c", "core.hooksPath=/dev/null", "update-ref", "--no-deref", "-m", message, ref, head, old)
+	return updateRef(ctx, path, "--no-deref", "-m", message, ref, head, old)
 }

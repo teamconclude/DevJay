@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -39,11 +40,15 @@ func branchCreation(ctx context.Context, path, branch string) (string, time.Time
 	if !filepath.IsAbs(logPath) {
 		logPath = filepath.Join(path, logPath)
 	}
-	file, err := os.Open(logPath)
+	// A named pipe here would block the Site's reader forever.
+	file, err := os.OpenFile(logPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return "", time.Time{}
 	}
 	defer file.Close()
+	if info, err := file.Stat(); err != nil || !info.Mode().IsRegular() {
+		return "", time.Time{}
+	}
 	// Only the first record is needed, even on long-lived branches. Git resolves
 	// the path so linked worktrees use the common repository's branch reflog.
 	line, err := bufio.NewReader(io.LimitReader(file, 16<<10)).ReadString('\n')

@@ -217,6 +217,17 @@ export function mountSuggestedActions(root, close, actionEvent) {
   let preparingMergeMethod = '';
   const confirmationKey = action => action?.status === 'ready' && action.plan?.id ? JSON.stringify([generation, action.siteID, action.plan.id]) : '';
   const countdownVerb = () => countdownMode === 'update' ? 'updating' : 'closing';
+  // A reloaded page must not restart a countdown that the user stopped. Each
+  // checked plan therefore starts one countdown, however often it is shown.
+  const countdownStorage = 'devjay-action-countdown';
+  const startsCountdown = id => {
+    const plan = `${generation}:${id}`;
+    try {
+      if (sessionStorage.getItem(countdownStorage) === plan) return false;
+      sessionStorage.setItem(countdownStorage, plan);
+    } catch { /* Without storage the page cannot tell; its first countdown runs. */ }
+    return true;
+  };
   const clearCountdown = () => { clearTimeout(timer); timer = null; };
   const stopCountdown = () => {
     clearCountdown(); countdownStopped = true; autoCountdown.checked = false;
@@ -256,7 +267,9 @@ export function mountSuggestedActions(root, close, actionEvent) {
     clearCountdown(); countdownIdentity = key; countdownMode = mode; countdownStopped = false; closing = false;
     countdown.hidden = !key;
     autoCountdown.disabled = !key; autoCountdown.checked = !!key;
-    if (key) { deadline = Date.now() + 5000; tickCountdown(); }
+    if (!key) return;
+    if (mode === 'update' && !startsCountdown(action.plan.id)) { stopCountdown(); return; }
+    deadline = Date.now() + 5000; tickCountdown();
   };
   autoCountdown.onchange = () => {
     if (disposed || autoCountdown.disabled || !countdownIdentity || closing || confirming) return;
@@ -264,6 +277,10 @@ export function mountSuggestedActions(root, close, actionEvent) {
     clearCountdown(); countdownStopped = false;
     deadline = Date.now() + 5000; tickCountdown();
   };
+  const publishNotes = p => [
+    p.baseUnverified && el('p', 'warning', `GitHub could not be checked. If an open pull request merges into another branch than ${p.publishBase || p.target}, cancel and try again later.`),
+    p.skipsPrePush && el('p', 'warning', 'This repository has a pre-push hook. DevJay does not run it, so its checks are skipped.'),
+  ].filter(Boolean);
   let branchRows = [];
   const filterBranches = () => {
     const query = search.value.trim().toLocaleLowerCase();
@@ -436,11 +453,12 @@ export function mountSuggestedActions(root, close, actionEvent) {
       let message = status === 'ready' ? 'No Git conflicts found. Remote work is preserved.' :
         status === 'preparing' ? 'Testing in a temporary checkout. Your branch is unchanged.' :
         status === 'running' ? 'Rechecking the branch and remote before applying.' : action?.message || '';
-      if (status === 'failed') message = message.split(/(?<=\.)\s/)[0];
+      if (status === 'failed') message = message.match(/^.*?\.(?=\s|$)/)?.[0] ?? message;
       plan.replaceChildren(el('strong', status === 'ready' || status === 'complete' ? 'good' : status === 'failed' ? 'warning' : '', titles[status] || 'Checking…'), el('p', 'copyable', message));
       if (status === 'ready') plan.append(el('p','help', kind === 'rebase-push' ?
         `Rebase onto ${p.publishBase}, then push to ${p.target}.` : `Push the checked rebased commits to ${p.target}.`),
-        el('p','help','Stops if either branch changes. Original commits are kept for recovery.'));
+        el('p','help',`Replaces the commits on ${p.target} (force push). Stops if either branch changes. Original commits are kept for recovery.`),
+        ...publishNotes(p));
       if (status === 'failed' || action?.recovery) {
         const details = el('details','action-details'); details.append(el('summary','','Details'));
         details.append(el('p','help copyable',action.message || ''));
@@ -461,7 +479,7 @@ export function mountSuggestedActions(root, close, actionEvent) {
         detailsSummary.textContent = 'Show details';
       }
       confirmationDetails.replaceChildren(detailsSummary, el('p', 'help copyable', revisions), list);
-      plan.replaceChildren(confirmationDetails);
+      plan.replaceChildren(confirmationDetails, ...(compact ? [] : publishNotes(p)));
       if (p.kind === 'merge-pr' && p.pinnedPR.unreviewed) plan.append(el('p', 'warning unreviewed', `Not reviewed: nobody has approved PR #${p.pinnedPR.number}. GitHub does not require a review to merge it into ${p.target}.`));
       if (p.deleteBranch) plan.append(el('p', 'warning', `This also deletes local branch ${p.branch}. A recovery reference will retain its commits.`));
       if (returnsToBranch(p.kind) && p.replaceDefault) plan.append(el('p', 'warning default-return', `Local ${p.target} has ${p.localAhead} ${p.localAhead === 1 ? 'commit' : 'commits'} outside ${p.remoteTarget}'s history. Their changes may already exist upstream under different commit IDs. All current ${p.target} commits will be retained in a separate recovery reference; only the remote version will be used for ${p.target}.`));

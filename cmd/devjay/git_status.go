@@ -11,8 +11,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -46,6 +48,8 @@ type GitStatus struct {
 	CanReplaceRemote bool            `json:"canReplaceRemote,omitempty"`
 	syncedReturnKey  string          // Pins the checkout and its published upstream for a card-initiated return.
 	prBase           pullRequestBase // The PR base used for Base; zero when it is the default branch.
+	prBranch         string          // The branch's name on GitHub, which can differ from the local name.
+	baseUnverified   bool            // GitHub has not said whether an open PR targets another branch.
 }
 type gitMeta struct {
 	BranchGeneration                                  string
@@ -66,6 +70,7 @@ func (m gitMeta) key() string {
 type remoteCache struct {
 	Key             string
 	PRBase          string // Kept across failed lookups; empty means the default branch.
+	PRBaseKnown     bool   // At least one lookup has succeeded for this key.
 	BaseChecked     time.Time
 	BaseError       string
 	Checked         time.Time
@@ -82,19 +87,35 @@ type remoteCache struct {
 	MergedPR        *MergedPullRequest
 }
 
-// Bound subprocess output as well as time; a huge working tree must not hang the UI.
+// Bound subprocess output as well as time; a huge working tree must not hang the
+// UI. The buffer is a named field on purpose: embedding it would also promote
+// ReadFrom, which io.Copy prefers over Write, and the limit would never apply.
+const commandOutputLimit = 16 << 20
+
+var errOutputLimit = errors.New("command output exceeded limit")
+
 type limitedOutput struct {
-	bytes.Buffer
+	buf      bytes.Buffer
+	limit    int
+	truncate bool   // Keep the beginning and discard the rest without failing.
+	stop     func() // Ends a command whose remaining output is not wanted.
 	overflow bool
 }
 
 func (b *limitedOutput) Write(p []byte) (int, error) {
-	n := len(p)
-	if b.Len()+n > 4<<20 {
-		b.overflow = true
-		return n, nil
+	room := b.limit - b.buf.Len()
+	if len(p) <= room {
+		return b.buf.Write(p)
 	}
-	return b.Buffer.Write(p)
+	b.overflow = true
+	b.buf.Write(p[:room])
+	if b.truncate {
+		return len(p), nil
+	}
+	if b.stop != nil {
+		b.stop()
+	}
+	return room, errOutputLimit
 }
 
 var toolPaths sync.Map
@@ -104,6 +125,19 @@ func toolPath(name string) string {
 	resolve, _ := toolPaths.LoadOrStore(key, sync.OnceValue(func() string { return resolveToolPath(name) }))
 	return resolve.(func() string)()
 }
+
+// Apps opened from Finder get a minimal PATH. Git still has to find filters
+// and credential helpers, such as git-lfs, that a package manager installed.
+func commandPath(path string) string {
+	directories := filepath.SplitList(path)
+	for _, dir := range []string{"/opt/homebrew/bin", "/usr/local/bin"} {
+		if !slices.Contains(directories, dir) {
+			directories = append(directories, dir)
+		}
+	}
+	return strings.Join(directories, string(filepath.ListSeparator))
+}
+
 func resolveToolPath(name string) string {
 	if p, err := exec.LookPath(name); err == nil {
 		return p
@@ -120,6 +154,9 @@ func resolveToolPath(name string) string {
 // Remote work cannot consume the slots reserved for short local readings.
 var commandSlots = make(chan struct{}, 4)
 var remoteCommandSlots = make(chan struct{}, 2)
+
+// A large download may take minutes and must not hold up GitHub status.
+var fetchCommandSlots = make(chan struct{}, 2)
 var actionCommandSlots = make(chan struct{}, 2)
 
 type commandFailure struct {
@@ -161,14 +198,20 @@ func runCommandInputOutput(ctx context.Context, slots chan struct{}, timeout tim
 		return nil, ctx.Err()
 	}
 	// Queue time is not part of the subprocess timeout. The caller can still cancel.
+	out := limitedOutput{limit: commandOutputLimit}
 	if timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
+		out.stop = cancel
 	}
 	cmd := exec.CommandContext(ctx, toolPath(name), args...)
 	cmd.Stdin = input
 	cmd.WaitDelay = time.Second
+	// Git starts ssh, pack and filter processes. Signal the whole group, so a
+	// timed-out fetch leaves no ssh behind and a stopped push stops uploading.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
 	overridden := map[string]bool{}
 	for _, v := range extraEnv {
 		k, _, _ := strings.Cut(v, "=")
@@ -183,6 +226,9 @@ func runCommandInputOutput(ctx context.Context, slots chan struct{}, timeout tim
 		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_TERMINAL_PROMPT", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_SSH_COMMAND", "GIT_OPTIONAL_LOCKS", "GH_PROMPT_DISABLED", "LC_ALL":
 			continue
 		}
+		if k == "PATH" {
+			v = "PATH=" + commandPath(strings.TrimPrefix(v, "PATH="))
+		}
 		cmd.Env = append(cmd.Env, v)
 	}
 	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=/usr/bin/false", "SSH_ASKPASS=/usr/bin/false", "GIT_OPTIONAL_LOCKS=0", "GH_PROMPT_DISABLED=1", "LC_ALL=C")
@@ -190,24 +236,29 @@ func runCommandInputOutput(ctx context.Context, slots chan struct{}, timeout tim
 		cmd.Env = append(cmd.Env, "GIT_SSH_COMMAND="+nonInteractiveSSH(os.Getenv("GIT_SSH_COMMAND")))
 	}
 	cmd.Env = append(cmd.Env, extraEnv...)
-	var out limitedOutput
+	if name == "git" {
+		cmd.Env = gitCommandEnvironment(ctx, cmd.Env)
+	}
 	cmd.Stdout = &out
 	if output != nil {
 		cmd.Stdout = output
 	}
-	var stderr limitedOutput
+	stderr := limitedOutput{limit: 1 << 20, truncate: true}
 	cmd.Stderr = &stderr
 	err := cmd.Run()
+	if ctx.Err() != nil && cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // Whatever ignored SIGTERM.
+	}
 	if out.overflow {
-		return nil, errors.New("command output exceeded limit")
+		return out.buf.Bytes(), errOutputLimit
 	}
 	if ctx.Err() != nil {
-		return out.Bytes(), ctx.Err()
+		return out.buf.Bytes(), ctx.Err()
 	}
 	if err != nil {
-		return out.Bytes(), &commandFailure{err: err, stderr: stderr.String()}
+		return out.buf.Bytes(), &commandFailure{err: err, stderr: stderr.buf.String()}
 	}
-	return out.Bytes(), nil
+	return out.buf.Bytes(), nil
 }
 func git(ctx context.Context, path string, args ...string) ([]byte, error) {
 	return runCommandWithSlots(ctx, commandSlots, 8*time.Second, "git", append([]string{"-C", path}, args...)...)
@@ -283,7 +334,9 @@ func inspectLocalBase(ctx context.Context, path string, prBase pullRequestBase) 
 	inside, err := git(ctx, path, "rev-parse", "--is-inside-work-tree")
 	if err != nil {
 		// Exit 128 alone also covers broken repositories, permission errors, etc.
-		if exitedWith(err, 128) && gitDiagnostic(err, "fatal: not a git repository (or any of the parent directories): .git") {
+		// A folder that is itself a Git directory has no working tree either.
+		if exitedWith(err, 128) && (gitDiagnostic(err, "fatal: not a git repository (or any of the parent directories): .git") ||
+			gitDiagnostic(err, "fatal: cannot use bare repository ")) {
 			s.Summary = "Not a Git working tree"
 			return s, m
 		}
@@ -296,7 +349,17 @@ func inspectLocalBase(ctx context.Context, path string, prBase pullRequestBase) 
 	if strings.TrimSpace(string(inside)) != "true" {
 		return failedLocalRead(path, errors.New("invalid repository response"), "")
 	}
-	data, err := git(ctx, path, "status", "--porcelain=v2", "--branch", "--ahead-behind", "-z", "--untracked-files=normal")
+	// A status can already run filters. Check the repository's settings first.
+	policy, err := readGitPolicy(ctx, path)
+	if err != nil {
+		return failedLocalRead(path, err, "")
+	}
+	if err := policy.err(); err != nil {
+		return failedLocalRead(path, err, "Not monitored. "+err.Error())
+	}
+	// Looking inside a submodule would run Git with that submodule's settings.
+	// Its checked-out commit is still compared; edits within it are not counted.
+	data, err := git(ctx, path, "status", "--porcelain=v2", "--branch", "--ahead-behind", "-z", "--untracked-files=normal", "--ignore-submodules=dirty")
 	if err != nil {
 		return failedLocalRead(path, err, "")
 	}
@@ -307,18 +370,20 @@ func inspectLocalBase(ctx context.Context, path string, prBase pullRequestBase) 
 		return failedLocalRead(path, errors.New("incomplete repository status"), "")
 	}
 	if m.Branch != "(detached)" && !m.Initial {
-		raw, err := git(ctx, path, "for-each-ref", "--format=%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream:short)", "--", "refs/heads/"+m.Branch)
+		raw, err := git(ctx, path, "for-each-ref", "--format=%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)", "--", "refs/heads/"+m.Branch)
 		if err != nil {
 			return failedLocalRead(path, err, "")
 		}
 		parts := strings.Split(strings.TrimSpace(string(raw)), "\x00")
-		if len(parts) != 4 {
+		if len(parts) != 3 {
 			return failedLocalRead(path, errors.New("incomplete upstream response"), "")
 		}
 		m.Ref, m.Remote, m.Merge = parts[0], parts[1], parts[2]
 		m.BranchGeneration, m.BranchCreated = branchCreation(ctx, path, m.Branch)
 		// A checkout change during the reading must not publish a mixed identity.
-		if s.Tracking != parts[3] {
+		// Git shortens an ambiguous name differently here and there, but any short
+		// form is the end of the full one.
+		if (s.Tracking == "") != (m.Ref == "") || !strings.HasSuffix("/"+m.Ref, "/"+s.Tracking) {
 			return failedLocalRead(path, errors.New("upstream changed during reading"), "")
 		}
 	}
@@ -346,10 +411,11 @@ func inspectLocalBase(ctx context.Context, path string, prBase pullRequestBase) 
 	m.RemoteURL = strings.TrimSpace(string(remoteURL))
 	m.GitHubRepo = githubRepo(m.RemoteURL)
 	// The identity is complete here, so a base read for another one is rejected.
-	if prBase.branch != "" && prBase.branch != m.Branch && !s.IsMainBranch && prBase.key == m.key() {
+	if prBase.branch != "" && prBase.branch != m.pullRequestBranch() && !s.IsMainBranch && prBase.key == m.key() {
 		m.prBase, s.prBase = prBase, prBase
 	}
 	m = m.withPullRequestBase(m.prBase.branch)
+	s.prBranch = m.pullRequestBranch()
 	s.Comparison, err = inspectHistoryComparison(ctx, m)
 	if err != nil {
 		return failedLocalRead(path, err, "")
@@ -456,8 +522,10 @@ func describeGit(s GitStatus, m gitMeta, c remoteCache) GitStatus {
 	if s.Changes > 0 && s.Tone == "good" {
 		s.Tone = "info"
 	}
+	s.baseUnverified = unverifiedPullRequestBase(m, c)
 	if awaitingPullRequestBase(m, c) {
-		s.Base = nil
+		// These all compare with the default branch, which may be the wrong one.
+		s.Base, s.BranchWork, s.Rebased = nil, nil, false
 	}
 	if s.Base != nil {
 		base := *s.Base
@@ -467,6 +535,8 @@ func describeGit(s GitStatus, m gitMeta, c remoteCache) GitStatus {
 				base.Note = c.BaseError
 			case c.BaseChecked.IsZero():
 				base.Note = "Base branch not checked yet"
+			case s.baseUnverified:
+				base.Note = "GitHub could not be checked for a PR with another target"
 			}
 		}
 		s.Base = &base
@@ -532,7 +602,7 @@ func refreshRemote(ctx context.Context, m gitMeta, c *remoteCache) {
 	// The PR names the branch to compare with. Read it before fetching that
 	// branch; its remote-tracking ref may not exist yet.
 	var prs []byte
-	lookup := m.GitHubRepo != "" && m.Branch != "(detached)" && !m.Initial
+	lookup := m.hasPullRequestLookup()
 	if lookup {
 		var err error
 		prs, err = listOpenBranchPRs(ctx, m)
@@ -559,7 +629,7 @@ func refreshRemote(ctx context.Context, m gitMeta, c *remoteCache) {
 			c.GitHub = prSummary(prs, owner)
 			c.PullRequests = openPullRequestLinks(prs, m.GitHubRepo)
 			if c.GitHub == "No open pull request" {
-				merged, err := runCommand(ctx, 15*time.Second, "gh", "pr", "list", "--repo", m.GitHubRepo, "--head", m.pullRequestBranch(), "--state", "merged", "--limit", "20", "--json", "number,state,headRefName,headRefOid,baseRefName,headRepository,mergedAt,url")
+				merged, err := runCommand(ctx, 15*time.Second, "gh", "pr", "list", "--repo", "github.com/"+m.GitHubRepo, "--head", m.pullRequestBranch(), "--state", "merged", "--limit", "20", "--json", "number,state,headRefName,headRefOid,baseRefName,headRepository,mergedAt,url")
 				if err == nil {
 					c.MergedPR, err = latestMergedPR(merged, m.GitHubRepo, m.pullRequestBranch())
 				}

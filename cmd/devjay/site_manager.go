@@ -140,6 +140,12 @@ func (m *siteManager) run() {
 	if err != nil {
 		log.Printf("Claude permission bridge unavailable: %v", err)
 	} else {
+		// Until the settings prove that DevJay's hook is installed, a helper from
+		// an older Claude session gets no prompt here. Read them before serving,
+		// so an enabled helper that reconnects after a restart is not turned away.
+		if !claudeHookInstalled() {
+			server.setEnabled(false)
+		}
 		m.claudePermissions = server
 		permissionChanges = server.changed
 	}
@@ -829,8 +835,9 @@ func (m *siteManager) shutdown() {
 // ShouldQuit runs on AppKit. Wait off that thread so windows stay responsive.
 func (m *siteManager) shouldQuit() bool {
 	ready, drained := m.lifecycle.quit()
+	// The manager may itself be waiting for this thread, so never wait for it.
 	if !ready && drained == nil && m.lifecycle.hasDrafts() {
-		m.send(func() {
+		go m.send(func() {
 			for id, viewer := range m.viewers {
 				if viewer.reviewEditing {
 					m.reviewCloseError(id, "Save or cancel your edits before quitting DevJay.")
@@ -864,9 +871,9 @@ func (m *siteManager) confirmRemove(id string) {
 	site := m.config.Sites[index]
 	m.removing = true
 	dialog := m.app.Dialog.Question().SetTitle("Remove Site?").SetMessage("Remove " + filepath.Base(site.Path) + " from all Profiles? Files in the folder are kept.").AttachToWindow(m.settings)
-	dialog.AddButton("Cancel").SetAsDefault().SetAsCancel().OnClick(func() { m.send(func() { m.removing = false }) })
+	dialog.AddButton("Cancel").SetAsDefault().SetAsCancel().OnClick(func() { go m.send(func() { m.removing = false }) })
 	dialog.AddButton("Remove Site").OnClick(func() {
-		m.send(func() {
+		go m.send(func() {
 			m.removing = false
 			if slices.Contains(m.config.Sites, site) {
 				m.remove(id)

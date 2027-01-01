@@ -35,6 +35,8 @@ type updateRelease struct{ version, url, checksum string }
 type appUpdater struct {
 	client                  *http.Client
 	bundle, staged, version string
+	installedTeam           func(context.Context, string) (string, error)
+	team                    string // Set when the installed app has a publisher signature.
 }
 
 func releaseArchitecture(goArch string, armHardware bool) string {
@@ -139,8 +141,40 @@ func updateCommand(ctx context.Context, name string, args ...string) error {
 	}
 	return nil
 }
-func verifyUpdateBundle(ctx context.Context, bundle, version string) error {
-	if err := updateCommand(ctx, "/usr/bin/codesign", "--verify", "--deep", "--strict", bundle); err != nil {
+
+var developerTeamPattern = regexp.MustCompile(`^[A-Z0-9]{10}$`)
+
+// The Developer ID team that signed an app, or "" for an ad-hoc signature.
+func signingTeam(ctx context.Context, bundle string) (string, error) {
+	out, err := exec.CommandContext(ctx, "/usr/bin/codesign", "--display", "--verbose=2", bundle).CombinedOutput()
+	if err != nil {
+		return "", errors.New("Could not read the installed application's signature")
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if team, ok := strings.CutPrefix(line, "TeamIdentifier="); ok && developerTeamPattern.MatchString(team) {
+			return team, nil
+		}
+	}
+	return "", nil
+}
+
+// Anyone can make a valid ad-hoc signature, and the checksum comes from the same
+// place as the archive. Only the publisher can satisfy this requirement.
+func teamRequirement(team string) string {
+	return `=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "` + team + `"`
+}
+
+// An empty team accepts any valid signature. Releases were signed ad hoc before
+// DevJay had a Developer ID, and those copies must still be able to update.
+func verifyUpdateBundle(ctx context.Context, bundle, version, team string) error {
+	args := []string{"--verify", "--deep", "--strict"}
+	if team != "" {
+		args = append(args, "-R", teamRequirement(team))
+	}
+	if err := updateCommand(ctx, "/usr/bin/codesign", append(args, bundle)...); err != nil {
+		if team != "" {
+			return errors.New("The update is not signed by the publisher of the installed app, so it was rejected. Download DevJay from its release page if you expected this.")
+		}
 		return err
 	}
 	for key, want := range map[string]string{"CFBundleIdentifier": "io.teamconclude.devjay", "CFBundleShortVersionString": version} {
@@ -154,6 +188,13 @@ func verifyUpdateBundle(ctx context.Context, bundle, version string) error {
 func (u *appUpdater) download(ctx context.Context, r *updateRelease, progress func(int)) (string, error) {
 	if err := u.installProblem(); err != nil {
 		return "", err
+	}
+	if u.installedTeam != nil {
+		team, err := u.installedTeam(ctx, u.bundle)
+		if err != nil {
+			return "", err
+		}
+		u.team = team
 	}
 	dir, err := os.MkdirTemp(filepath.Dir(u.bundle), ".devjay-update-")
 	if err != nil {
@@ -236,7 +277,7 @@ func (u *appUpdater) download(ctx context.Context, r *updateRelease, progress fu
 	if err = updateCommand(ctx, "/usr/bin/ditto", "-x", "-k", filepath.Join(dir, "update.zip"), filepath.Join(dir, "unpacked")); err != nil {
 		return "", err
 	}
-	if err = verifyUpdateBundle(ctx, filepath.Join(dir, "unpacked/DevJay.app"), r.version); err != nil {
+	if err = verifyUpdateBundle(ctx, filepath.Join(dir, "unpacked/DevJay.app"), r.version, u.team); err != nil {
 		return "", err
 	}
 	success = true

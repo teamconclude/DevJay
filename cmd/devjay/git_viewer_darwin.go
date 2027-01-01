@@ -271,6 +271,9 @@ func (m *siteManager) openViewer(req viewerRequest, parent *application.WebviewW
 				if !r.ready {
 					r.ready = true
 					m.showViewer(id)
+				} else {
+					// The page was reloaded. Do not block quitting for lost text.
+					m.releasePRDraft(r)
 				}
 				m.emitViewer(id)
 			}
@@ -346,7 +349,9 @@ func (m *siteManager) registerViewerEvents() {
 			if r == nil {
 				return
 			}
-			if req.Operation == "pr-review-load" || req.Operation == "pr-review-anchor" || req.Operation == "pr-review-comment" || req.Operation == "pr-review-comment-check" || req.Operation == "pr-review-comment-retry" || req.Operation == "pr-review-submit" || req.Operation == "pr-review-check" || req.Operation == "pr-review-retry" || req.Operation == "pr-review-draft" {
+			switch req.Operation {
+			case "pr-review-load", "pr-review-anchor", "pr-review-comment", "pr-review-comment-check", "pr-review-comment-retry",
+				"pr-review-submit", "pr-review-check", "pr-review-retry", "pr-review-draft", "pr-review-open":
 				m.handlePRReviewRequest(id, req)
 				return
 			}
@@ -367,7 +372,10 @@ func (m *siteManager) registerViewerEvents() {
 				if site := m.runtime[r.state.SiteID]; site != nil && site.Ready {
 					open := viewerRequest{SiteID: r.state.SiteID, Kind: "review", NewWindow: true}
 					if r.state.Review != nil {
-						open.BaseRef, open.IgnoreWhitespace, open.reviewWhitespace = r.state.Review.BaseRef, r.state.Review.IgnoreWhitespace, true
+						open.IgnoreWhitespace, open.reviewWhitespace = r.state.Review.IgnoreWhitespace, true
+						if !r.state.Review.autoBase {
+							open.BaseRef = r.state.Review.BaseRef
+						}
 					}
 					m.openViewer(open, r.window, site)
 				}

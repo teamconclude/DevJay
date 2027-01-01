@@ -71,17 +71,21 @@ func applyPushWithRecovery(ctx context.Context, p *CheckoutPlan, recovery string
 	verifyCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	out, err := actionGit(verifyCtx, p.path, "ls-remote", "--exit-code", "--heads", "--", p.remoteURL, p.remoteRef)
-	fields := strings.Fields(string(out))
-	if err == nil && len(fields) == 2 && fields[0] == p.Head && fields[1] == p.remoteRef {
+	remoteHead := listedRemoteHead(out, p.remoteRef)
+	if err == nil && remoteHead == p.Head {
 		// Do not overwrite a newer observation from another Git client.
 		_, _ = publishTrackingRef(verifyCtx, p.path, p.trackingRef, p.Head, p.TargetHead, "DevJay: confirmed push")
 		return CheckoutAction{Status: "complete", Recovery: recovery, Message: fmt.Sprintf("Pushed %d %s to %s. Local files and branch are unchanged.", p.Commits, commitWord(p.Commits), p.Target)}
 	}
 	message := "Could not confirm the push result. Check origin before trying again; no automatic retry was attempted."
-	if pushErr != nil && err == nil && len(fields) == 2 {
+	// After a time limit the server may still be working on what it received.
+	interrupted := errors.Is(pushErr, context.DeadlineExceeded) || errors.Is(pushErr, context.Canceled)
+	if interrupted {
+		message = "The push did not finish in time, so its outcome is unknown. It may still arrive. Check origin before trying again; no automatic retry was attempted."
+	} else if pushErr != nil && err == nil && remoteHead != "" {
 		message = "Push was rejected or stopped. Origin does not point to the confirmed commit. Check remote changes, branch protection, and authentication before trying again. No force-push was attempted."
 	}
-	if p.Kind == "publish" {
+	if p.Kind == "publish" && !interrupted {
 		message = "The rebased push was rejected or its result could not be verified. Check the remote before doing anything else; DevJay will not retry." + manualPublish
 	}
 	return CheckoutAction{Status: "failed", Recovery: recovery, Message: message}

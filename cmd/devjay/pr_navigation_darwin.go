@@ -44,7 +44,7 @@ func openPullRequestBrowserWith(ctx context.Context, url string, newTab bool, ru
 			detail = strings.TrimSpace(failure.stderr)
 		}
 		if len(detail) > 1024 {
-			detail = detail[:1024] + "…"
+			detail = strings.ToValidUTF8(detail[:1024], "") + "…"
 		}
 		return "", fmt.Errorf("The browser did not confirm opening the PR. Check it before trying again.\n\nBrowser helper: %s", detail)
 	}

@@ -340,7 +340,7 @@ func loadGitViewSelection(ctx context.Context, v *GitView, refresh bool, selecti
 	}
 	if v.Kind == "edits" {
 		for _, group := range []string{"Staged", "Unstaged"} {
-			args := []string{"diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "--find-renames"}
+			args := []string{"diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--name-status", "-z", "--find-renames"}
 			if group == "Staged" {
 				args = append(args, "--cached")
 			}
@@ -713,7 +713,7 @@ func selectViewFile(ctx context.Context, v *GitView, index int) {
 			return
 		}
 	}
-	args := []string{"diff", "--no-color", "--no-ext-diff", "--no-textconv", "--find-renames", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/"}
+	args := []string{"diff", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--find-renames", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/"}
 	if v.IgnoreWhitespace {
 		args = append(args, "--ignore-all-space")
 	}
@@ -732,7 +732,8 @@ func selectViewFile(ctx context.Context, v *GitView, index int) {
 		args = append(args, file.OldPath)
 	}
 	out, err := viewerGit(ctx, v.root, args...)
-	if err != nil {
+	// The displayed part is far smaller than the read limit, so show that much.
+	if err != nil && !errors.Is(err, errOutputLimit) {
 		v.DiffNote = "Could not display this diff (it may exceed the read limit). Inspect it in your editor or Git client."
 		return
 	}
