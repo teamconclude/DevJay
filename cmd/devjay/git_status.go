@@ -43,14 +43,17 @@ type GitStatus struct {
 	Checked       string             `json:"checked"`
 	LocalNote     string             `json:"localNote,omitempty"`
 
-	CanReplaceRemote bool   `json:"canReplaceRemote,omitempty"`
-	syncedReturnKey  string // Pins the checkout and its published upstream for a card-initiated return.
+	CanReplaceRemote bool            `json:"canReplaceRemote,omitempty"`
+	syncedReturnKey  string          // Pins the checkout and its published upstream for a card-initiated return.
+	prBase           pullRequestBase // The PR base used for Base; zero when it is the default branch.
 }
 type gitMeta struct {
 	BranchGeneration                                  string
 	BranchCreated                                     time.Time
 	Path, Branch, OID, Ref, Remote, Merge, GitHubRepo string
 	DefaultBranch, DefaultRemote, DefaultRef          string
+	BaseBranch, BaseRef                               string // On DefaultRemote: the open PR's base, otherwise the default branch.
+	prBase                                            pullRequestBase
 	RemoteURL                                         string
 	Initial, Comparable                               bool
 	ReadError                                         error
@@ -62,6 +65,7 @@ func (m gitMeta) key() string {
 
 type remoteCache struct {
 	Key             string
+	PRBase          string // Kept across failed lookups; empty means the default branch.
 	BaseChecked     time.Time
 	BaseError       string
 	Checked         time.Time
@@ -262,6 +266,12 @@ func failedLocalRead(path string, err error, message string) (GitStatus, gitMeta
 }
 
 func inspectLocal(ctx context.Context, path string) (GitStatus, gitMeta) {
+	return inspectLocalBase(ctx, path, pullRequestBase{})
+}
+
+// The PR base comes from the manager's state, never from the frontend. It is
+// ignored when the checkout no longer has the identity it was read for.
+func inspectLocalBase(ctx context.Context, path string, prBase pullRequestBase) (GitStatus, gitMeta) {
 	s := GitStatus{Tone: "muted", Checked: time.Now().Format(time.RFC3339)}
 	m := gitMeta{Path: path}
 	if info, err := os.Stat(path); err != nil || !info.IsDir() {
@@ -329,21 +339,26 @@ func inspectLocal(ctx context.Context, path string) (GitStatus, gitMeta) {
 		m.DefaultRef = "refs/remotes/" + remote + "/" + s.DefaultBranch
 	}
 	s.IsMainBranch = m.Branch == s.DefaultBranch || (s.DefaultBranch == "" && (m.Branch == "main" || m.Branch == "master" || m.Branch == "develop"))
-	s.Comparison, err = inspectHistoryComparison(ctx, m)
-	if err != nil {
-		return failedLocalRead(path, err, "")
-	}
-	s.Base = inspectBranchBase(ctx, s, m)
 	remoteURL, err := git(ctx, path, "remote", "get-url", remote)
 	if err != nil && !(exitedWith(err, 2) && gitDiagnostic(err, "error: No such remote ")) {
 		return failedLocalRead(path, err, "")
 	}
 	m.RemoteURL = strings.TrimSpace(string(remoteURL))
 	m.GitHubRepo = githubRepo(m.RemoteURL)
+	// The identity is complete here, so a base read for another one is rejected.
+	if prBase.branch != "" && prBase.branch != m.Branch && !s.IsMainBranch && prBase.key == m.key() {
+		m.prBase, s.prBase = prBase, prBase
+	}
+	m = m.withPullRequestBase(m.prBase.branch)
+	s.Comparison, err = inspectHistoryComparison(ctx, m)
+	if err != nil {
+		return failedLocalRead(path, err, "")
+	}
+	s.Base = inspectBranchBase(ctx, s, m)
 	if m.Ref != "" {
 		s.Tracking = strings.TrimPrefix(m.Ref, "refs/remotes/")
 	}
-	if !s.IsMainBranch && m.DefaultRef != "" && m.RemoteURL != "" && m.Comparable &&
+	if !s.IsMainBranch && m.BaseRef != "" && m.RemoteURL != "" && m.Comparable &&
 		strings.HasPrefix(m.Ref, "refs/remotes/") && trackedPullRequestBranch(m.Remote, m.Merge) != "" &&
 		s.Ahead == 0 && s.Behind == 0 && s.Changes == 0 && s.Conflicts == 0 {
 		s.syncedReturnKey = m.key()
@@ -441,6 +456,9 @@ func describeGit(s GitStatus, m gitMeta, c remoteCache) GitStatus {
 	if s.Changes > 0 && s.Tone == "good" {
 		s.Tone = "info"
 	}
+	if awaitingPullRequestBase(m, c) {
+		s.Base = nil
+	}
 	if s.Base != nil {
 		base := *s.Base
 		if base.Note == "" {
@@ -448,7 +466,7 @@ func describeGit(s GitStatus, m gitMeta, c remoteCache) GitStatus {
 			case c.BaseError != "":
 				base.Note = c.BaseError
 			case c.BaseChecked.IsZero():
-				base.Note = "Default branch not checked yet"
+				base.Note = "Base branch not checked yet"
 			}
 		}
 		s.Base = &base
@@ -511,7 +529,21 @@ func refreshRemote(ctx context.Context, m gitMeta, c *remoteCache) {
 	} else if m.Remote == "." {
 		c.Checked = time.Now()
 	}
-	refreshDefaultBranch(ctx, m, c)
+	// The PR names the branch to compare with. Read it before fetching that
+	// branch; its remote-tracking ref may not exist yet.
+	var prs []byte
+	lookup := m.GitHubRepo != "" && m.Branch != "(detached)" && !m.Initial
+	if lookup {
+		var err error
+		prs, err = listOpenBranchPRs(ctx, m)
+		c.ChecksAttempted = time.Now()
+		c.CheckHeads = pullRequestHeads(prs, m.GitHubRepo)
+		c.ChecksRetry = err != nil || c.CheckHeads == nil
+		if !c.ChecksRetry {
+			c.updatePullRequestBase(ctx, m, prs)
+		}
+	}
+	refreshBaseBranch(ctx, m, c)
 	c.GitHub = ""
 	if m.GitHubRepo == "" && isSSHRemote(m.RemoteURL) {
 		c.GitHub = "GitHub info unavailable for this remote host"
@@ -519,17 +551,13 @@ func refreshRemote(ctx context.Context, m gitMeta, c *remoteCache) {
 	c.Reviews = nil
 	c.PullRequests = nil
 	c.MergedPR = nil
-	if m.GitHubRepo != "" && m.Branch != "(detached)" && !m.Initial {
-		out, err := listOpenBranchPRs(ctx, m)
-		c.ChecksAttempted = time.Now()
-		c.CheckHeads = pullRequestHeads(out, m.GitHubRepo)
-		c.ChecksRetry = err != nil || c.CheckHeads == nil
+	if lookup {
 		if c.ChecksRetry {
 			c.GitHub = "GitHub unavailable"
 		} else {
 			owner := strings.Split(m.GitHubRepo, "/")[0]
-			c.GitHub = prSummary(out, owner)
-			c.PullRequests = openPullRequestLinks(out, m.GitHubRepo)
+			c.GitHub = prSummary(prs, owner)
+			c.PullRequests = openPullRequestLinks(prs, m.GitHubRepo)
 			if c.GitHub == "No open pull request" {
 				merged, err := runCommand(ctx, 15*time.Second, "gh", "pr", "list", "--repo", m.GitHubRepo, "--head", m.pullRequestBranch(), "--state", "merged", "--limit", "20", "--json", "number,state,headRefName,headRefOid,baseRefName,headRepository,mergedAt,url")
 				if err == nil {
@@ -550,9 +578,9 @@ func refreshRemote(ctx context.Context, m gitMeta, c *remoteCache) {
 			refreshPullRequestAuthors(ctx, m.GitHubRepo, c.PullRequests)
 			reviewCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 			defer cancel()
-			var prs []pullRequest
-			if json.Unmarshal(out, &prs) == nil {
-				for _, pr := range prs {
+			var open []pullRequest
+			if json.Unmarshal(prs, &open) == nil {
+				for _, pr := range open {
 					if strings.EqualFold(pr.HeadRepositoryOwner.Login, owner) {
 						if report := fetchReviewFindings(reviewCtx, m.GitHubRepo, pr); report != nil {
 							c.Reviews = append(c.Reviews, *report)

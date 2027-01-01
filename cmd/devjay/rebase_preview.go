@@ -27,29 +27,29 @@ type RebaseCheck struct {
 // objects. No worktree registration, local refs, config, hooks or files are changed.
 // Repository hooks, filters, rerere and user-configured merge drivers must not
 // turn a conflict into a false success (or run side effects) during the trial.
-func rebasePreview(ctx context.Context, path string) RebaseCheck {
-	return runRebaseTrial(ctx, path, false, nil)
+func rebasePreview(ctx context.Context, path string, prBase pullRequestBase) RebaseCheck {
+	return runRebaseTrial(ctx, path, prBase, false, nil)
 }
 
-func runRebaseTrial(ctx context.Context, path string, realIdentity bool, apply func(string, RebaseCheck) error) RebaseCheck {
-	return runRebaseTrialFrom(ctx, path, realIdentity, "", apply)
+func runRebaseTrial(ctx context.Context, path string, prBase pullRequestBase, realIdentity bool, apply func(string, RebaseCheck) error) RebaseCheck {
+	return runRebaseTrialFrom(ctx, path, prBase, realIdentity, "", apply)
 }
 
 // sourceHead is only used to reproduce remote history for publication checks.
 // The caller supplies a verified commit ID; the Site still remains untouched.
-func runRebaseTrialFrom(ctx context.Context, path string, realIdentity bool, sourceHead string, apply func(string, RebaseCheck) error) RebaseCheck {
+func runRebaseTrialFrom(ctx context.Context, path string, prBase pullRequestBase, realIdentity bool, sourceHead string, apply func(string, RebaseCheck) error) RebaseCheck {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	result := RebaseCheck{Status: "unavailable", Message: "Could not verify the rebase safely." + manualPublish}
-	s, m := inspectLocal(ctx, path)
+	s, m := inspectLocalBase(ctx, path, prBase)
 	if sourceHead == "" {
 		sourceHead = m.OID
 	}
-	result.Branch, result.Head, result.Target = s.Branch, m.OID, m.DefaultBranch
+	result.Branch, result.Head, result.Target = s.Branch, m.OID, m.BaseBranch
 	if s.Base != nil {
 		result.BaseHead = s.Base.Head
 	}
-	if m.ReadError != nil || m.Initial || m.Branch == "(detached)" || m.DefaultRef == "" || s.IsMainBranch {
+	if m.ReadError != nil || m.Initial || m.Branch == "(detached)" || m.BaseRef == "" || s.IsMainBranch {
 		return result
 	}
 	if s.Changes > 0 || s.Conflicts > 0 {
@@ -114,8 +114,8 @@ func runRebaseTrialFrom(ctx context.Context, path string, realIdentity bool, sou
 	if sshErr != nil {
 		return result
 	}
-	if _, err := runCommandWithEnv(ctx, actionCommandSlots, 30*time.Second, []string{"GIT_SSH_COMMAND=" + ssh}, "git", "-C", tmp, "-c", "core.hooksPath=/dev/null", "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance", "--refmap=", "--", remote, "+refs/heads/"+m.DefaultBranch+":refs/remotes/preview/base"); err != nil {
-		result.Message = "Could not fetch the latest default branch. Check network access and authentication, then try again."
+	if _, err := runCommandWithEnv(ctx, actionCommandSlots, 30*time.Second, []string{"GIT_SSH_COMMAND=" + ssh}, "git", "-C", tmp, "-c", "core.hooksPath=/dev/null", "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance", "--refmap=", "--", remote, "+refs/heads/"+m.BaseBranch+":refs/remotes/preview/base"); err != nil {
+		result.Message = "Could not fetch the latest base branch. Check network access and authentication, then try again."
 		return result
 	}
 	target, err := trial("rev-parse", "--verify", "refs/remotes/preview/base^{commit}")
@@ -124,7 +124,7 @@ func runRebaseTrialFrom(ctx context.Context, path string, realIdentity bool, sou
 	}
 	result.TargetHead = strings.TrimSpace(string(target))
 	if _, err := trial("merge-base", sourceHead, result.TargetHead); err != nil {
-		result.Message = "Could not establish shared history with the default branch. Review the branch and rebase manually."
+		result.Message = "Could not establish shared history with the base branch. Review the branch and rebase manually."
 		return result
 	}
 	if _, err := trial("checkout", "--quiet", "--detach", sourceHead); err != nil {
@@ -148,11 +148,11 @@ func runRebaseTrialFrom(ctx context.Context, path string, realIdentity bool, sou
 		}
 		result.NewHead = strings.TrimSpace(string(head))
 		result.Status = "clean"
-		result.Message = "No conflicts found against the latest fetched default branch. This check used a temporary checkout; your Site is unchanged. Recheck before applying if either branch changes."
+		result.Message = "No conflicts found against the latest fetched base branch. This check used a temporary checkout; your Site is unchanged. Recheck before applying if either branch changes."
 	}
 	// A result for a checkout that changed while the trial ran is not actionable.
-	after, meta := inspectLocal(ctx, path)
-	if meta.ReadError != nil || meta.OID != m.OID || meta.Branch != m.Branch || meta.DefaultRef != m.DefaultRef || after.Changes > 0 || after.Conflicts > 0 {
+	after, meta := inspectLocalBase(ctx, path, prBase)
+	if meta.ReadError != nil || meta.OID != m.OID || meta.Branch != m.Branch || meta.BaseRef != m.BaseRef || after.Changes > 0 || after.Conflicts > 0 {
 		result.Status, result.Files = "stale", nil
 		result.Message = "The checkout changed during the check. Check the rebase again."
 	}

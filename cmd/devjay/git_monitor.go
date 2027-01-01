@@ -364,7 +364,7 @@ func watchGitWithControl(ctx context.Context, path string, control *gitWatchCont
 		if workCtx.Err() != nil {
 			return
 		}
-		s, m := inspectLocal(workCtx, path)
+		s, m := inspectLocalBase(workCtx, path, pullRequestBase{cache.Key, cache.PRBase})
 		if workCtx.Err() != nil {
 			return
 		}
@@ -504,10 +504,17 @@ func watchGitWithControl(ctx context.Context, path string, control *gitWatchCont
 				continue
 			}
 			remoteCancel = nil
+			retargeted := result.cache.PRBase != cache.PRBase
 			cache = result.cache
 			if result.checksOnly {
 				if result.needsFull {
 					cache.Attempted = time.Time{}
+				}
+				if retargeted {
+					// This reading still describes the previous base. Replace it
+					// before publishing; the full refresh then fetches the new one.
+					changes.immediate(time.Now())
+					continue
 				}
 				if haveLocal {
 					status, _ := applyLocalReading(local, meta, &cache, &last)

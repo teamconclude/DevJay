@@ -58,7 +58,7 @@ func (m *siteManager) prepareAction(req ActionRequest, r *siteRuntime, parent *a
 		m.actionReply(req.RequestID, "The Site is not ready or an action is already running for this Site. Refresh and try again.")
 		return
 	}
-	title := map[string]string{"switch": "Confirm branch switch", "replace": "Confirm branch replacement", "push": "Confirm push", "publish": "Confirm rebased push", "update": "Confirm branch update", "rebase": "Confirm rebase", "rebase-push": "Rebase and push", "merged": "Confirm return to PR target branch", "approved": "Confirm return to default branch", "synced": "Confirm return to default branch", "merge-pr": "Confirm PR merge and return"}[req.Kind]
+	title := map[string]string{"switch": "Confirm branch switch", "replace": "Confirm branch replacement", "push": "Confirm push", "publish": "Confirm rebased push", "update": "Confirm branch update", "rebase": "Confirm rebase", "rebase-push": "Rebase and push", "merged": "Confirm return to PR target branch", "approved": "Confirm return to PR target branch", "synced": "Confirm return to base branch", "merge-pr": "Confirm PR merge and return"}[req.Kind]
 	if title == "" {
 		m.actionReply(req.RequestID, "Unknown action.")
 		return
@@ -90,7 +90,8 @@ func (m *siteManager) prepareAction(req ActionRequest, r *siteRuntime, parent *a
 	d.cancel = cancel
 	generation := d.generation
 	merged := r.Git.MergedPR
-	d.action = &CheckoutAction{SiteID: req.SiteID, Kind: req.Kind, Status: "preparing", Message: "Checking the checkout and fetching the remote…"}
+	req.prBase = r.Git.prBase
+	d.action = &CheckoutAction{SiteID: req.SiteID, Kind: req.Kind, Target: req.TargetBranch, Status: "preparing", Message: "Checking the checkout and fetching the remote…"}
 	if d.ready {
 		showSuggestionsWindow(d.window, d.parent, d.anchor)
 	}
@@ -153,7 +154,7 @@ func (m *siteManager) registerCheckoutActions() {
 					m.actionReply(req.RequestID, "Open this action from the branch’s card menu.")
 					return
 				}
-				req.approvedPR = d.action.Plan.ApprovedPR
+				req.pinnedPR = d.action.Plan.PinnedPR
 				req.syncedReturnKey = d.action.Plan.syncedReturnKey
 			}
 			var parent *application.WebviewWindow
@@ -222,6 +223,10 @@ func (m *siteManager) registerCheckoutActions() {
 				m.actionReply(req.RequestID, "The Site changed. Open the action again.")
 				return
 			}
+			if plan.baseChanged(r.Git) {
+				m.actionReply(req.RequestID, "The branch this work is compared with changed. Close this confirmation and open the action again.")
+				return
+			}
 			// Consume the token before starting. Duplicate clicks cannot execute twice.
 			if !m.lifecycle.begin() {
 				m.actionReply(req.RequestID, "DevJay is quitting. The action was not started.")
@@ -229,7 +234,7 @@ func (m *siteManager) registerCheckoutActions() {
 			}
 			m.actionReply(req.RequestID, "")
 			generation := d.generation
-			d.action = &CheckoutAction{ID: plan.ID, SiteID: id, Kind: plan.Kind, Status: "running", Message: "Applying the confirmed action. Please wait…"}
+			d.action = &CheckoutAction{ID: plan.ID, SiteID: id, Kind: plan.Kind, Target: plan.Target, Status: "running", Message: "Applying the confirmed action. Please wait…"}
 			m.broadcast()
 			go func() {
 				defer m.lifecycle.finish()
@@ -239,7 +244,7 @@ func (m *siteManager) registerCheckoutActions() {
 					result = applyCheckoutAction(context.Background(), plan)
 				}
 				result.SiteID = id
-				result.ID = plan.ID
+				result.ID, result.Target = plan.ID, plan.Target
 				m.send(func() {
 					if !m.currentActionDialog(d, generation, r) {
 						return

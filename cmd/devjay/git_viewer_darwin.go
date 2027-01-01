@@ -106,6 +106,9 @@ func (m *siteManager) viewerLoad(id string, work func(context.Context, *GitView)
 	version := r.generation
 	v := *r.state
 	v.Version, v.Loading, v.Error = version, true, ""
+	if site := m.runtime[v.SiteID]; site != nil {
+		v.prBase = site.Git.prBase
+	}
 	v.Editor = nil
 	r.state = &v
 	m.emitViewer(id)

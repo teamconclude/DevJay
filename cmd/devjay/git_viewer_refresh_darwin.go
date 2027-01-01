@@ -94,7 +94,7 @@ func (m *siteManager) startViewerRefresh(id string) {
 	version := r.generation
 	next := *r.state
 	if site := m.runtime[next.SiteID]; site != nil {
-		next.RemoteNote, next.Rebased = site.Git.RemoteNote, site.Git.Rebased
+		next.RemoteNote, next.Rebased, next.prBase = site.Git.RemoteNote, site.Git.Rebased, site.Git.prBase
 		if next.Kind == "review" {
 			next.ReviewPRs = nil
 			if next.Branch != "" && next.Branch == site.Git.Branch {

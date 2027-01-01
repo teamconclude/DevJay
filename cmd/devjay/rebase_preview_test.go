@@ -78,7 +78,7 @@ func TestRebasePreviewCleanAndConflictingPreserveCheckout(t *testing.T) {
 			}
 			previewTemps := t.TempDir()
 			t.Setenv("TMPDIR", previewTemps)
-			result := rebasePreview(context.Background(), repo)
+			result := rebasePreview(context.Background(), repo, pullRequestBase{})
 			if result.Status != name || result.Target != "develop" || result.TargetHead != wantTarget || result.BaseHead != oldBase {
 				t.Fatalf("unexpected check: %+v", result)
 			}
@@ -110,7 +110,7 @@ func TestRebasePreviewRejectsUnionResolution(t *testing.T) {
 	fixtureGit(t, seed, "commit", "-m", "union driver")
 	fixtureGit(t, seed, "push")
 	before := checkoutFingerprint(t, repo)
-	result := rebasePreview(context.Background(), repo)
+	result := rebasePreview(context.Background(), repo, pullRequestBase{})
 	if result.Status != "conflicts" || !strings.Contains(result.Message, "Claude or Astra") {
 		t.Fatalf("silently resolved conflict: %+v", result)
 	}
@@ -146,7 +146,7 @@ func TestRebasePreviewRejectsUnsafeOrUnknownStates(t *testing.T) {
 				cancel()
 			}
 			before := checkoutFingerprint(t, repo)
-			result := rebasePreview(ctx, repo)
+			result := rebasePreview(ctx, repo, pullRequestBase{})
 			if result.Status != "unavailable" {
 				t.Fatalf("unsafe success: %+v", result)
 			}

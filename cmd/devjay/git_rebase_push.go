@@ -24,7 +24,7 @@ func checkRebaseAndPush(ctx context.Context, p *CheckoutPlan, apply func(string,
 		return err
 	}
 	var historyErr error
-	check := runRebaseTrial(ctx, p.path, true, func(tmp string, check RebaseCheck) error {
+	check := runRebaseTrial(ctx, p.path, p.prBase, true, func(tmp string, check RebaseCheck) error {
 		if check.Head != p.Head || check.TargetHead != p.publishBaseHead {
 			return errors.New("The branches changed during the check." + manualPublish)
 		}

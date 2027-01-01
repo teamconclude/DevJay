@@ -14,18 +14,18 @@ func isPublishAction(kind string) bool { return kind == "publish" || kind == "re
 func isPushAction(kind string) bool { return kind == "push" || isPublishAction(kind) }
 
 func preparePublishBase(ctx context.Context, p *CheckoutPlan, m gitMeta) error {
-	if m.DefaultBranch == "" || m.DefaultBranch == p.Branch || m.DefaultRef == "" || m.DefaultRemote == "" || m.DefaultRemote == "." {
-		return errors.New("Could not verify a separate remote default branch." + manualPublish)
+	if m.BaseBranch == "" || m.BaseBranch == p.Branch || m.BaseRef == "" || m.DefaultRemote == "" || m.DefaultRemote == "." {
+		return errors.New("Could not verify a separate remote base branch." + manualPublish)
 	}
-	p.PublishBase, p.publishBaseRef, p.publishBaseRemote = m.DefaultBranch, m.DefaultRef, m.DefaultRemote
+	p.PublishBase, p.publishBaseRef, p.publishBaseRemote = m.BaseBranch, m.BaseRef, m.DefaultRemote
 	p.publishBaseURL = gitString(ctx, p.path, "remote", "get-url", m.DefaultRemote)
 	if p.publishBaseURL == "" {
-		return errors.New("Could not verify the default branch remote." + manualPublish)
+		return errors.New("Could not verify the base branch remote." + manualPublish)
 	}
-	if _, err := fetchTrackingRef(ctx, p.path, m.DefaultRemote, "refs/heads/"+m.DefaultBranch, m.DefaultRef, true); err != nil {
-		return errors.New("Could not fetch the latest default branch. Nothing was pushed." + manualPublish)
+	if _, err := fetchTrackingRef(ctx, p.path, m.DefaultRemote, "refs/heads/"+m.BaseBranch, m.BaseRef, true); err != nil {
+		return errors.New("Could not fetch the latest base branch. Nothing was pushed." + manualPublish)
 	}
-	p.publishBaseHead = gitString(ctx, p.path, "rev-parse", "--verify", m.DefaultRef+"^{commit}")
+	p.publishBaseHead = gitString(ctx, p.path, "rev-parse", "--verify", m.BaseRef+"^{commit}")
 	return nil
 }
 
@@ -46,15 +46,15 @@ func prepareRebasedPublish(ctx context.Context, p *CheckoutPlan, m gitMeta) erro
 }
 
 func validatePublishBase(ctx context.Context, p *CheckoutPlan, m gitMeta, checkRemote bool) error {
-	if p.publishBaseHead == "" || m.DefaultBranch != p.PublishBase || m.DefaultRef != p.publishBaseRef || m.DefaultRemote != p.publishBaseRemote ||
+	if p.publishBaseHead == "" || m.BaseBranch != p.PublishBase || m.BaseRef != p.publishBaseRef || m.DefaultRemote != p.publishBaseRemote ||
 		gitString(ctx, p.path, "remote", "get-url", p.publishBaseRemote) != p.publishBaseURL {
-		return errors.New("The default branch configuration changed. Nothing was pushed." + manualPublish)
+		return errors.New("The base branch configuration changed. Nothing was pushed." + manualPublish)
 	}
 	if checkRemote {
 		out, err := actionGit(ctx, p.path, "ls-remote", "--exit-code", "--heads", "--", p.publishBaseURL, "refs/heads/"+p.PublishBase)
 		fields := strings.Fields(string(out))
 		if err != nil || len(fields) != 2 || fields[0] != p.publishBaseHead || fields[1] != "refs/heads/"+p.PublishBase {
-			return errors.New("The default branch changed or could not be verified. Nothing was pushed." + manualPublish)
+			return errors.New("The base branch changed or could not be verified. Nothing was pushed." + manualPublish)
 		}
 	}
 	return nil
@@ -85,7 +85,7 @@ func checkRebasedHistory(ctx context.Context, p *CheckoutPlan, actualPath, newHe
 	if _, err := publishSeries(ctx, p.path, oldBase, p.TargetHead); err != nil {
 		return err
 	}
-	check := runRebaseTrialFrom(ctx, p.path, false, p.TargetHead, func(tmp string, check RebaseCheck) error {
+	check := runRebaseTrialFrom(ctx, p.path, p.prBase, false, p.TargetHead, func(tmp string, check RebaseCheck) error {
 		if check.Head != p.Head || check.TargetHead != p.publishBaseHead {
 			return errors.New("The branches changed during the conflict check. Nothing was pushed." + manualPublish)
 		}

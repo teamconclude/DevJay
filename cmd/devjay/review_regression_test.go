@@ -165,7 +165,7 @@ esac`)
 			}
 			if kind == "default" {
 				cache := remoteCache{}
-				refreshDefaultBranch(context.Background(), meta, &cache)
+				refreshBaseBranch(context.Background(), meta, &cache)
 				if cache.BaseError == "" {
 					t.Fatal("symbolic default accepted")
 				}

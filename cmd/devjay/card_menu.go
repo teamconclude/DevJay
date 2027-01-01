@@ -100,7 +100,7 @@ type cardGitOption struct {
 	returnOption                                         *cardGitOption // Local cleanup offered alongside a rebase.
 	syncedReturnKey                                      string
 	source                                               cardMenuRequest
-	approvedPR                                           *approvedBranchPR
+	pinnedPR                                             *branchPR
 	Kind, Branch, Head, Target, Tracking, DisabledReason string
 	MergedNumber                                         int
 	Commits                                              int
@@ -114,21 +114,24 @@ func syncedCardOption(git GitStatus) *cardGitOption {
 	if git.syncedReturnKey == "" || git.Summary != "Up to date" || git.LocalNote != "" || git.RemoteNote != "" || git.MergedPR != nil {
 		return nil
 	}
-	return &cardGitOption{Kind: "synced", Branch: git.Branch, Head: git.Head, Target: git.DefaultBranch, Tracking: git.Tracking, syncedReturnKey: git.syncedReturnKey}
+	return &cardGitOption{Kind: "synced", Branch: git.Branch, Head: git.Head, Target: git.baseBranch(), Tracking: git.Tracking, syncedReturnKey: git.syncedReturnKey}
 }
 
-// A branch menu has no PR number. Only use an unambiguous approved PR for
-// this published tip and default branch. PR status rows identify their own PR.
-func approvedCardOption(number int, git GitStatus) *cardGitOption {
+// PR status rows identify their own PR, so they return to its base. A branch
+// menu has no PR number: only use an unambiguous approved PR for this published
+// tip into the branch it is compared with. Without an approval, a PR's own row
+// only offers the merge; local cleanup stays with the In sync return.
+func pullRequestCardOption(number int, git GitStatus) *cardGitOption {
 	if git.Summary != "Up to date" || git.LocalNote != "" || git.RemoteNote != "" || git.Changes != 0 ||
 		git.Conflicts != 0 || git.Ahead != 0 || git.Behind != 0 || git.IsMainBranch || git.Branch == git.DefaultBranch ||
 		git.MergedPR != nil || git.Tracking == "" {
 		return nil
 	}
-	var match *approvedBranchPR
+	var match *branchPR
 	for _, link := range git.PullRequests {
-		pr := link.approvedReturn
-		if pr == nil || (number != 0 && pr.Number != number) || pr.head != git.Head || pr.base != git.DefaultBranch {
+		pr := link.pinned
+		if pr == nil || (number != 0 && pr.Number != number) || pr.head != git.Head || pr.base == git.Branch ||
+			(number == 0 && (pr.Unreviewed || pr.base != git.baseBranch())) {
 			continue
 		}
 		if match != nil {
@@ -139,7 +142,11 @@ func approvedCardOption(number int, git GitStatus) *cardGitOption {
 	if match == nil {
 		return nil
 	}
-	return &cardGitOption{Kind: "approved", Branch: git.Branch, Head: git.Head, Target: git.DefaultBranch, Tracking: git.Tracking, approvedPR: match}
+	kind := "approved"
+	if match.Unreviewed {
+		kind = "merge-pr"
+	}
+	return &cardGitOption{Kind: kind, Branch: git.Branch, Head: git.Head, Target: match.base, Tracking: git.Tracking, pinnedPR: match}
 }
 
 func makeCardGitOption(req cardMenuRequest, git GitStatus) *cardGitOption {
@@ -148,8 +155,8 @@ func makeCardGitOption(req cardMenuRequest, git GitStatus) *cardGitOption {
 		return nil
 	}
 	option.source = req // Repeat the same lookup if the user selects this item.
-	if option.Kind == "rebase-push" && option.Target == git.DefaultBranch && req.offersBranchReturn() {
-		option.returnOption = approvedCardOption(0, git)
+	if option.Kind == "rebase-push" && option.Target == git.baseBranch() && req.offersBranchReturn() {
+		option.returnOption = pullRequestCardOption(0, git)
 		if option.returnOption == nil {
 			option.returnOption = syncedCardOption(git)
 		}
@@ -159,8 +166,8 @@ func makeCardGitOption(req cardMenuRequest, git GitStatus) *cardGitOption {
 
 func suggestedCardGitOption(req cardMenuRequest, git GitStatus) *cardGitOption {
 	if req.Kind == "pr-status" {
-		if approved := approvedCardOption(req.Number, git); approved != nil {
-			return approved
+		if option := pullRequestCardOption(req.Number, git); option != nil {
+			return option
 		}
 		// Otherwise use the usual numbered PR menu (including merged returns).
 	}
@@ -211,7 +218,7 @@ func suggestedCardGitOption(req cardMenuRequest, git GitStatus) *cardGitOption {
 	// their own action, and app/PR menus retain their dedicated purpose.
 	if req.Number == 0 && req.BundleID == "" && req.BaseBranch == "" && !req.PublishRebased {
 		if req.offersBranchReturn() {
-			if option := approvedCardOption(0, git); option != nil {
+			if option := pullRequestCardOption(0, git); option != nil {
 				return option
 			}
 		}
@@ -330,6 +337,8 @@ func (option *cardGitOption) title() string {
 		return fmt.Sprintf("Push %d commits…", option.Commits)
 	case "approved", "synced":
 		return "Return to " + option.Target + " & delete local branch…"
+	case "merge-pr":
+		return option.mergeTitle()
 	case "merged", "return":
 		return "Return to " + option.Target + "…"
 	case "publish":
@@ -351,7 +360,9 @@ func (option *cardGitOption) tooltip() string {
 	case "update":
 		return "Fetch the latest commits, then confirm a fast-forward update. Requires a clean checkout and no local-only commits."
 	case "approved":
-		return fmt.Sprintf("Verify approved PR #%d and its remote tip, then confirm local branch cleanup.", option.approvedPR.Number)
+		return fmt.Sprintf("Verify approved PR #%d and its remote tip, then confirm local branch cleanup.", option.pinnedPR.Number)
+	case "merge-pr":
+		return option.mergeHint()
 	case "synced":
 		return "Verify the published commit, then confirm returning to " + option.Target + " and deleting the local branch."
 	case "merged":
@@ -363,8 +374,20 @@ func (option *cardGitOption) tooltip() string {
 	}
 }
 
+func (option *cardGitOption) mergeTitle() string {
+	return fmt.Sprintf("Merge PR #%d & return to %s…", option.pinnedPR.Number, option.Target)
+}
+
+func (option *cardGitOption) mergeHint() string {
+	pr := "the approved PR"
+	if option.pinnedPR.Unreviewed {
+		pr = "this PR without an approval"
+	}
+	return "Merge " + pr + " on GitHub, return to " + option.Target + ", and delete the local feature branch after confirmation"
+}
+
 // A newer remote tip is expected: preparation fetches it. A different local
-// branch/commit or default-branch identity requires reopening the menu.
+// branch/commit or base-branch identity requires reopening the menu.
 func (option *cardGitOption) request(siteID string, git GitStatus) (ActionRequest, bool) {
 	return option.requestFor(cardMenuGitAction, siteID, git)
 }
@@ -387,12 +410,12 @@ func (option *cardGitOption) requestFor(selected cardMenuAction, siteID string, 
 	}
 	req := ActionRequest{SiteID: siteID, Kind: option.Kind, Branch: option.Branch, Head: option.Head}
 	switch option.Kind {
-	case "approved", "merged", "synced":
+	case "approved", "merged", "synced", "merge-pr":
 		req.syncedReturnKey = option.syncedReturnKey
-		if option.Kind == "approved" && *current.approvedPR != *option.approvedPR {
+		if option.pinnedPR != nil && *current.pinnedPR != *option.pinnedPR {
 			return ActionRequest{}, false
 		}
-		req.TargetBranch, req.DeleteBranch, req.approvedPR = option.Target, true, option.approvedPR
+		req.TargetBranch, req.DeleteBranch, req.pinnedPR = option.Target, true, option.pinnedPR
 	case "return":
 		req.Kind, req.TargetBranch = "switch", option.Target
 	case "rebase-push":
@@ -486,12 +509,15 @@ func cardMenuActions(req cardMenuRequest, git GitStatus, option *cardGitOption) 
 	case option != nil && (option.Kind == "approved" || option.Kind == "synced") && req.Kind != "site":
 		items = []cardMenuItem{view, review, gitAction, browser, newTab}
 		if req.Kind == "pr-status" {
-			merge := cardMenuItem{Action: cardMenuMergePR, Title: fmt.Sprintf("Merge PR #%d & return to %s…", req.Number, option.Target), Hint: "Merge the approved PR on GitHub, return to the default branch, and delete the local feature branch after confirmation", Disabled: gitAction.Disabled}
+			merge := cardMenuItem{Action: cardMenuMergePR, Title: option.mergeTitle(), Hint: option.mergeHint(), Disabled: gitAction.Disabled}
 			if merge.Disabled {
 				merge.Hint = gitAction.Hint
 			}
 			items = append([]cardMenuItem{merge}, items...)
 		}
+	case option != nil && option.Kind == "merge-pr":
+		// The browser stays first: a plain click must not start an unreviewed merge.
+		items = []cardMenuItem{browser, option.menuItem(cardMenuMergePR), newTab}
 	case req.Number > 0 && req.Kind == "review-status":
 		items = []cardMenuItem{review, view, browser, newTab}
 	case req.Number > 0:

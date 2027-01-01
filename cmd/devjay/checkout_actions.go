@@ -14,9 +14,10 @@ import (
 )
 
 type ActionRequest struct {
-	syncedReturnKey      string            // Captured by the In sync menu and retained when toggling deletion.
-	approvedPR           *approvedBranchPR // Supplied only by the card menu or its existing confirmation.
-	preferredMergeMethod string            // Manager preference, used only when no method is explicitly selected.
+	syncedReturnKey      string          // Captured by the In sync menu and retained when toggling deletion.
+	pinnedPR             *branchPR       // Supplied only by the card menu or its existing confirmation.
+	prBase               pullRequestBase // Set by the manager from its current Site state.
+	preferredMergeMethod string          // Manager preference, used only when no method is explicitly selected.
 
 	Anchor       *cardAnchor `json:"anchor,omitempty"`
 	RequestID    string      `json:"requestID,omitempty"`
@@ -32,8 +33,9 @@ type ActionRequest struct {
 }
 
 type CheckoutPlan struct {
+	prBase                                                             pullRequestBase // Zero when the comparison base is the default branch.
 	syncedReturnKey                                                    string
-	ApprovedPR                                                         *approvedBranchPR `json:"approvedPR,omitempty"`
+	PinnedPR                                                           *branchPR `json:"pinnedPR,omitempty"`
 	mergeCommit                                                        string
 	preferredMergeMethod                                               string
 	MergeMethod                                                        string   `json:"mergeMethod,omitempty"`
@@ -70,6 +72,7 @@ type CheckoutPlan struct {
 type CheckoutAction struct {
 	ID              string         `json:"id,omitempty"`
 	Kind            string         `json:"kind,omitempty"`
+	Target          string         `json:"target,omitempty"` // Names the destination while no plan is attached.
 	CurrentBranch   string         `json:"currentBranch,omitempty"`
 	CurrentHead     string         `json:"currentHead,omitempty"`
 	SiteID          string         `json:"siteID"`
@@ -95,13 +98,13 @@ func actionGit(ctx context.Context, path string, args ...string) ([]byte, error)
 }
 
 func cleanCheckout(ctx context.Context, path string) (GitStatus, gitMeta, error) {
-	return inspectActionCheckout(ctx, path, false)
+	return inspectActionCheckout(ctx, path, pullRequestBase{}, false)
 }
 
 // A push publishes a pinned commit and never touches the index or worktree.
 // Edits may continue, but conflicts and unfinished Git operations still block it.
-func inspectActionCheckout(ctx context.Context, path string, allowEdits bool) (GitStatus, gitMeta, error) {
-	s, m := inspectLocal(ctx, path)
+func inspectActionCheckout(ctx context.Context, path string, prBase pullRequestBase, allowEdits bool) (GitStatus, gitMeta, error) {
+	s, m := inspectLocalBase(ctx, path, prBase)
 	if m.ReadError != nil || m.OID == "" || m.Initial || m.Branch == "(detached)" {
 		return s, m, errors.New("Could not read a checked-out branch. Refresh the Site and try again.")
 	}
@@ -173,19 +176,23 @@ func branchInOtherWorktree(ctx context.Context, path, branch string) bool {
 }
 
 func prepareCheckoutAction(ctx context.Context, path string, req ActionRequest, merged *MergedPullRequest) (*CheckoutPlan, error) {
-	s, m, err := inspectActionCheckout(ctx, path, req.Kind == "push")
+	s, m, err := inspectActionCheckout(ctx, path, req.prBase, req.Kind == "push")
 	if err != nil {
 		return nil, err
 	}
 	if m.OID != req.Head || m.Branch != req.Branch {
 		return nil, errors.New("The checkout changed. Review the current branch and try again.")
 	}
+	if usesComparisonBase(req.Kind) && m.prBase != req.prBase {
+		// Never fall back silently to the default branch for a pinned PR base.
+		return nil, errors.New("The branch or its remote changed, so its pull request base must be read again. Refresh the Site and try again.")
+	}
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
 		return nil, err
 	}
 	p := &CheckoutPlan{ID: hex.EncodeToString(b), Kind: req.Kind, Branch: m.Branch, Head: m.OID, path: path, Expires: time.Now().Add(5 * time.Minute)}
-	p.branchGeneration = m.BranchGeneration
+	p.branchGeneration, p.prBase = m.BranchGeneration, m.prBase
 	p.upstreamRef, p.upstreamRemote, p.upstreamMerge = m.Ref, m.Remote, m.Merge
 	p.gitDir = gitString(ctx, path, "rev-parse", "--absolute-git-dir")
 	p.gitDirInfo, err = os.Stat(p.gitDir)
@@ -205,8 +212,9 @@ func prepareCheckoutAction(ctx context.Context, path string, req ActionRequest, 
 		}
 		p.Target, p.remote, p.remoteRef, p.trackingRef = s.Tracking, m.Remote, m.Merge, m.Ref
 	case "merged", "approved", "synced", "merge-pr", "rebase":
-		target := m.DefaultBranch
-		if req.Kind == "merged" {
+		target := m.BaseBranch
+		switch req.Kind {
+		case "merged":
 			if merged == nil {
 				return nil, errors.New("The merged PR is no longer available. Refresh the Site.")
 			}
@@ -214,6 +222,14 @@ func prepareCheckoutAction(ctx context.Context, path string, req ActionRequest, 
 				return nil, errors.New("This branch does not exactly match the merged PR. No checkout changes were made.")
 			}
 			target = merged.Base
+		case "approved", "merge-pr":
+			if !req.pinnedPR.matchesCheckout(s, m) {
+				return nil, errors.New("The PR and its upstream must match the current checkout.")
+			}
+			if req.Kind == "approved" && req.pinnedPR.Unreviewed {
+				return nil, errors.New("The PR is not approved. Use the In sync menu to return and delete the local branch.")
+			}
+			p.PinnedPR, target = req.pinnedPR, req.pinnedPR.base
 		}
 		if target == "" || target == m.Branch || s.IsMainBranch {
 			return nil, errors.New("Could not determine a different return or rebase target branch.")
@@ -222,14 +238,8 @@ func prepareCheckoutAction(ctx context.Context, path string, req ActionRequest, 
 			return nil, errors.New("The target branch changed. Open the action again.")
 		}
 		p.Target, p.remote, p.remoteRef, p.trackingRef = target, m.DefaultRemote, "refs/heads/"+target, "refs/remotes/"+m.DefaultRemote+"/"+target
-		if _, err := git(ctx, path, "check-ref-format", "--branch", p.Target); err != nil {
+		if !exactBranchName(ctx, path, p.Target) {
 			return nil, errors.New("The target branch name cannot be checked out safely.")
-		}
-		if req.Kind == "approved" || req.Kind == "merge-pr" {
-			if !req.approvedPR.matchesCheckout(s, m) {
-				return nil, errors.New("The approved PR and its upstream must match the current checkout.")
-			}
-			p.ApprovedPR = req.approvedPR
 		}
 		if req.Kind == "synced" {
 			if req.syncedReturnKey == "" || s.syncedReturnKey != req.syncedReturnKey {
@@ -282,7 +292,7 @@ func prepareCheckoutAction(ctx context.Context, path string, req ActionRequest, 
 		}
 	}
 	if p.Kind == "rebase-push" {
-		if (req.TargetBranch != "" && req.TargetBranch != m.DefaultBranch) || (req.TargetRemote != "" && req.TargetRemote != m.DefaultRemote) {
+		if (req.TargetBranch != "" && req.TargetBranch != m.BaseBranch) || (req.TargetRemote != "" && req.TargetRemote != m.DefaultRemote) {
 			return nil, errors.New("The base branch changed." + manualPublish)
 		}
 		if err := preparePublishBase(ctx, p, m); err != nil {
@@ -335,7 +345,7 @@ func prepareCheckoutAction(ctx context.Context, path string, req ActionRequest, 
 				return nil, errors.New("The branch has incoming or rewritten upstream commits." + manualPublish)
 			}
 		}
-		check := rebasePreview(ctx, path)
+		check := rebasePreview(ctx, path, p.prBase)
 		if check.Status != "clean" {
 			return nil, &rebaseActionError{check}
 		}
@@ -361,7 +371,7 @@ func validateCheckoutPlan(ctx context.Context, p *CheckoutPlan, checkRemote bool
 	if err != nil || p.gitDirInfo == nil || !os.SameFile(info, p.gitDirInfo) || gitString(ctx, p.path, "rev-parse", "--absolute-git-dir") != p.gitDir {
 		return errors.New("The checkout folder was replaced. Review the action again.")
 	}
-	s, m, err := inspectActionCheckout(ctx, p.path, p.Kind == "push")
+	s, m, err := inspectActionCheckout(ctx, p.path, p.prBase, p.Kind == "push")
 	if err != nil {
 		return err
 	}
@@ -380,12 +390,12 @@ func validateCheckoutPlan(ctx context.Context, p *CheckoutPlan, checkRemote bool
 	if (p.Kind == "update" || isPushAction(p.Kind) || p.Kind == "replace") && (m.Ref != p.trackingRef || m.Merge != p.remoteRef || m.Remote != p.remote) {
 		return errors.New("The upstream changed. Review the action again.")
 	}
-	if p.Kind != "merged" && p.Kind != "update" && !isPushAction(p.Kind) && p.Kind != "replace" && (m.DefaultBranch != p.Target || m.DefaultRef != p.trackingRef) {
-		return errors.New("The default branch changed. Review the action again.")
+	if (p.Kind == "rebase" || p.Kind == "synced") && (m.BaseBranch != p.Target || m.BaseRef != p.trackingRef) {
+		return errors.New("The target branch changed. Review the action again.")
 	}
-	// A merged return pins the PR base, independently of the remote's default.
-	// Still protect a source branch that became the default during confirmation.
-	if p.Kind == "merged" && (s.IsMainBranch || m.DefaultRemote != p.remote) {
+	// Merged and approved returns pin the PR base, independently of the remote's
+	// default. Still protect a source branch that became the default meanwhile.
+	if p.returnsToBranch() && p.Kind != "synced" && (s.IsMainBranch || m.DefaultRemote != p.remote) {
 		return errors.New("The return source or remote changed. Review the action again.")
 	}
 	if p.Kind == "synced" {
@@ -399,11 +409,11 @@ func validateCheckoutPlan(ctx context.Context, p *CheckoutPlan, checkRemote bool
 		}
 	}
 	if p.Kind == "approved" || (p.Kind == "merge-pr" && p.mergeCommit == "") {
-		if !p.ApprovedPR.matchesCheckout(s, m) {
-			return errors.New("The checkout no longer matches the approved PR and its upstream.")
+		if !p.PinnedPR.matchesCheckout(s, m) {
+			return errors.New("The checkout no longer matches the PR and its upstream.")
 		}
 		if checkRemote {
-			if err := p.ApprovedPR.verifyPublished(ctx, p); err != nil {
+			if err := p.PinnedPR.verifyPublished(ctx, p); err != nil {
 				return err
 			}
 			if p.Kind == "merge-pr" {
@@ -477,7 +487,7 @@ func applyCheckoutAction(ctx context.Context, p *CheckoutPlan) (result CheckoutA
 	defer func() {
 		defer func() {
 			if p.Kind == "merge-pr" && p.mergeCommit != "" {
-				result.Message = fmt.Sprintf("PR #%d merged on GitHub. ", p.ApprovedPR.Number) + strings.ReplaceAll(result.Message, " Nothing was pushed.", "")
+				result.Message = fmt.Sprintf("PR #%d merged on GitHub. ", p.PinnedPR.Number) + strings.ReplaceAll(result.Message, " Nothing was pushed.", "")
 			}
 		}()
 		result.Kind = p.Kind
@@ -555,7 +565,7 @@ func applyCheckoutAction(ctx context.Context, p *CheckoutPlan) (result CheckoutA
 		return nil
 	}
 	if p.Kind == "rebase" {
-		check := runRebaseTrial(ctx, p.path, true, func(tmp string, check RebaseCheck) error {
+		check := runRebaseTrial(ctx, p.path, p.prBase, true, func(tmp string, check RebaseCheck) error {
 			expectedResultHead = check.NewHead
 			if check.Head != p.Head || check.TargetHead != p.TargetHead {
 				return errors.New("The branches changed. Review the rebase again.")
@@ -673,7 +683,7 @@ func applyCheckoutAction(ctx context.Context, p *CheckoutPlan) (result CheckoutA
 		var verifyErr error
 		switch p.Kind {
 		case "approved":
-			verifyErr = p.ApprovedPR.verifyPublished(ctx, p)
+			verifyErr = p.PinnedPR.verifyPublished(ctx, p)
 		case "synced":
 			verifyErr = p.verifySyncedBranch(ctx)
 		}

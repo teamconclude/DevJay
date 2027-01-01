@@ -10,22 +10,27 @@ import (
 	"time"
 )
 
-const approvedPRFields = "number,state,isDraft,reviewDecision,headRefName,baseRefName,headRepository,headRepositoryOwner,headRefOid"
+const pinnedPRFields = "number,state,isDraft,reviewDecision,headRefName,baseRefName,headRepository,headRepositoryOwner,headRefOid"
 
 // The confirmation displays the number. The backend pins the repository, refs,
 // and commit so it can recheck the same PR before deleting a local branch.
-type approvedBranchPR struct {
-	Number                   int `json:"number"`
+type branchPR struct {
+	Number int `json:"number"`
+	// Nobody approved the PR and GitHub requires no review. Only a PR merge
+	// accepts this, and its confirmation has to say so.
+	Unreviewed               bool `json:"unreviewed,omitempty"`
 	repo, branch, base, head string
 }
 
-func (pr pullRequest) approvedReturn(repo string) *approvedBranchPR {
-	if pr.State != "OPEN" || pr.IsDraft || pr.ReviewDecision != "APPROVED" || pr.Number <= 0 ||
+// An empty decision means that no review is required and none was decisive.
+// Required reviews and requested changes are never pinned.
+func (pr pullRequest) pin(repo string) *branchPR {
+	if pr.State != "OPEN" || pr.IsDraft || (pr.ReviewDecision != "APPROVED" && pr.ReviewDecision != "") || pr.Number <= 0 ||
 		pr.HeadRefName == "" || pr.BaseRefName == "" || pr.HeadRefName == pr.BaseRefName || pr.HeadRefOid == "" ||
 		repo == "" || !strings.EqualFold(pr.HeadRepository.NameWithOwner, repo) {
 		return nil
 	}
-	return &approvedBranchPR{Number: pr.Number, repo: repo, branch: pr.HeadRefName, base: pr.BaseRefName, head: pr.HeadRefOid}
+	return &branchPR{Number: pr.Number, Unreviewed: pr.ReviewDecision == "", repo: repo, branch: pr.HeadRefName, base: pr.BaseRefName, head: pr.HeadRefOid}
 }
 
 func (p *CheckoutPlan) returnsToBranch() bool {
@@ -35,9 +40,16 @@ func (p *CheckoutPlan) returnsToBranch() bool {
 // This also runs after switching, when HEAD describes the destination. Read
 // the original branch by name and verify its configured remote ref directly.
 func (p *CheckoutPlan) verifySyncedBranch(ctx context.Context) error {
-	target, err := defaultBranch(ctx, p.path, p.upstreamRemote)
-	if err != nil || target != p.Target {
-		return errors.New("The default branch changed or could not be verified.")
+	// The PR base was pinned at preparation. Without one, follow the default.
+	target := p.prBase.branch
+	if target == "" {
+		var err error
+		if target, err = defaultBranch(ctx, p.path, p.upstreamRemote); err != nil {
+			return errors.New("The default branch could not be verified.")
+		}
+	}
+	if target != p.Target {
+		return errors.New("The return branch changed.")
 	}
 	source, err := readSwitchBranch(ctx, p.path, p.Branch)
 	if err != nil || source.head != p.Head || source.generation != p.branchGeneration ||
@@ -51,21 +63,22 @@ func (p *CheckoutPlan) verifySyncedBranch(ctx context.Context) error {
 	return nil
 }
 
-func (pr *approvedBranchPR) matchesCheckout(s GitStatus, m gitMeta) bool {
-	return pr != nil && pr.head == m.OID && pr.base == m.DefaultBranch && strings.EqualFold(pr.repo, m.GitHubRepo) &&
+// The PR names its own base. verifyPublished checks on GitHub that it still does.
+func (pr *branchPR) matchesCheckout(s GitStatus, m gitMeta) bool {
+	return pr != nil && pr.head == m.OID && pr.base != "" && pr.base != m.Branch && strings.EqualFold(pr.repo, m.GitHubRepo) &&
 		pr.branch == trackedPullRequestBranch(m.Remote, m.Merge) && strings.HasPrefix(m.Ref, "refs/remotes/") &&
 		m.Comparable && s.Ahead == 0 && s.Behind == 0 && !s.IsMainBranch
 }
 
 // Approval can be withdrawn while the dialog is open, independently of Git.
 // Verify both the pinned PR and the published feature tip before proceeding.
-func (pr *approvedBranchPR) verifyPublished(ctx context.Context, p *CheckoutPlan) error {
-	out, err := runCommand(ctx, 15*time.Second, "gh", "pr", "view", strconv.Itoa(pr.Number), "--repo", "github.com/"+pr.repo, "--json", approvedPRFields)
+func (pr *branchPR) verifyPublished(ctx context.Context, p *CheckoutPlan) error {
+	out, err := runCommand(ctx, 15*time.Second, "gh", "pr", "view", strconv.Itoa(pr.Number), "--repo", "github.com/"+pr.repo, "--json", pinnedPRFields)
 	var current pullRequest
 	if err != nil || json.Unmarshal(out, &current) != nil {
 		return fmt.Errorf("Could not verify PR #%d on GitHub. Refresh the Site and try again.", pr.Number)
 	}
-	if latest := current.approvedReturn(pr.repo); latest == nil || *latest != *pr {
+	if latest := current.pin(pr.repo); latest == nil || *latest != *pr {
 		return fmt.Errorf("PR #%d changed. Review its approval, branches, and latest commit before returning.", pr.Number)
 	}
 	if !remoteBranchAt(ctx, p.path, p.upstreamRemote, p.upstreamMerge, p.Head) {

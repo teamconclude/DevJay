@@ -14,14 +14,23 @@ func TestApprovedReturnRequiresOpenApprovedPRInSameRepository(t *testing.T) {
 	var good pullRequest
 	good.Number, good.State, good.ReviewDecision = 42, "OPEN", "APPROVED"
 	good.HeadRefName, good.HeadRefOid, good.BaseRefName, good.HeadRepository.NameWithOwner = "feature", "tip", "develop", "team/project"
+	if pr := good.pin("team/project"); pr == nil || pr.Unreviewed {
+		t.Fatalf("approval lost: %+v", pr)
+	}
+	unreviewed := good
+	unreviewed.ReviewDecision = ""
+	if pr := unreviewed.pin("team/project"); pr == nil || !pr.Unreviewed {
+		t.Fatalf("a PR without an approval must be marked: %+v", pr)
+	}
 	for _, change := range []func(*pullRequest){
+		func(p *pullRequest) { p.ReviewDecision = "CHANGES_REQUESTED" }, func(p *pullRequest) { p.ReviewDecision = "UNKNOWN" },
 		func(p *pullRequest) { p.IsDraft = true }, func(p *pullRequest) { p.State = "MERGED" }, func(p *pullRequest) { p.State = "CLOSED" },
 		func(p *pullRequest) { p.ReviewDecision = "REVIEW_REQUIRED" }, func(p *pullRequest) { p.HeadRepository.NameWithOwner = "team/fork" },
 		func(p *pullRequest) { p.HeadRefOid = "" }, func(p *pullRequest) { p.BaseRefName = "feature" },
 	} {
 		pr := good
 		change(&pr)
-		if pr.approvedReturn("team/project") != nil {
+		if pr.pin("team/project") != nil {
 			t.Fatalf("accepted unavailable PR: %+v", pr)
 		}
 	}

@@ -301,7 +301,7 @@ for (const kind of ['approved', 'synced']) test(`${kind} return explains the ups
  const render=mountSuggestedActions(root,()=>{},(...args)=>calls.push(args));
  const site={id:'site',git:{branch:'feature',defaultBranch:'develop'}};
  const plan={id:'delete',kind,branch:'feature',head:'tip',target:'develop',targetHead:'base',deleteBranch:true};
- if (kind === 'approved') plan.approvedPR = {number:42};
+ if (kind === 'approved') plan.pinnedPR = {number:42};
  const state={suggestedSite:'site',sites:[site],action:{siteID:'site',kind,status:'ready',plan}};
  render(state);
  assert.match(suggestionSteps(plan,true).join(' '),kind === 'approved' ? /PR #42 is still open and approved/ : /published upstream still points to the same commit as feature/);
@@ -321,7 +321,7 @@ test('merge and return explicitly confirms GitHub merge and local deletion witho
  t.mock.timers.enable({apis:['setTimeout','Date'],now:1000});
  const root=new Element('root'),calls=[];
  const render=mountSuggestedActions(root,()=>{},(...args)=>calls.push(args));
- const plan={id:'merge-token',kind:'merge-pr',approvedPR:{number:42},branch:'feature',head:'tip',target:'develop',targetHead:'base',deleteBranch:true,mergeMethod:'merge',mergeMethods:['merge','squash','rebase']};
+ const plan={id:'merge-token',kind:'merge-pr',pinnedPR:{number:42},branch:'feature',head:'tip',target:'develop',targetHead:'base',deleteBranch:true,mergeMethod:'merge',mergeMethods:['merge','squash','rebase']};
  render({suggestedSite:'site',sites:[{id:'site',git:{branch:'feature'}}],action:{siteID:'site',kind:'merge-pr',status:'ready',plan}});
  assert.match(suggestionSteps(plan,true).join(' '),/merge PR #42 into develop on GitHub using a merge commit/);
  assert.match(suggestionSteps(plan,true).join(' '),/Delete local branch feature only after the return succeeds/);
@@ -338,9 +338,34 @@ test('merge and return explicitly confirms GitHub merge and local deletion witho
  assert.equal(actionLabels(plan,'failed').title,'PR merge and return stopped');
 }));
 
+test('merging an unreviewed PR says so outside the collapsed details',()=>withDocument(()=>{
+ const root=new Element('root'),render=mountSuggestedActions(root,()=>{},()=>{});
+ const plan={id:'merge-token',kind:'merge-pr',pinnedPR:{number:42,unreviewed:true},branch:'feature',head:'tip',target:'develop',targetHead:'base',deleteBranch:true,mergeMethod:'rebase',mergeMethods:['rebase']};
+ const state=plan=>({suggestedSite:'site',sites:[{id:'site',git:{branch:'feature'}}],action:{siteID:'site',kind:'merge-pr',status:'ready',plan}});
+ render(state(plan));
+ const note=nodes(root).find(n=>n.className==='warning unreviewed');
+ assert.equal(note.textContent,'Not reviewed: nobody has approved PR #42. GitHub does not require a review to merge it into develop.');
+ assert.ok(!nodes(classNode(root,'confirmation-details')).includes(note));
+ assert.match(suggestionSteps(plan,true)[0],/^Recheck that no review is required, no changes are requested and checks pass, then merge PR #42 into develop/);
+ const approved={...plan,id:'approved-token',pinnedPR:{number:42}};
+ render(state(approved));
+ assert.ok(!nodes(root).some(n=>n.className==='warning unreviewed'));
+ assert.match(suggestionSteps(approved,true)[0],/^Recheck approval and passing checks/);
+}));
+
+test('return progress and results name the PR target instead of the default branch',()=>withDocument(()=>{
+ const root=new Element('root'),render=mountSuggestedActions(root,()=>{},()=>{});
+ const site={id:'site',git:{branch:'feature',defaultBranch:'production'}};
+ for(const kind of ['approved','merged','synced']) for(const [status,title] of [['preparing','Checking return to develop…'],['running','Returning to develop…'],['complete','Returned to develop']]) {
+  render({suggestedSite:'site',sites:[site],action:{siteID:'site',kind,status,target:'develop'}});
+  assert.ok(nodes(root).some(n=>n.textContent===title),`${kind} ${status}`);
+  assert.ok(!nodes(root).some(n=>/production/.test(n.textContent)),`${kind} ${status}`);
+ }
+}));
+
 test('merge method changes require a fresh confirmation and cannot confirm the previous plan while pending',()=>withDocument(()=>{
  const root=new Element('root'),calls=[],render=mountSuggestedActions(root,()=>{},(...args)=>calls.push(args));
- const plan={id:'squash-token',kind:'merge-pr',approvedPR:{number:42},branch:'feature',head:'tip',target:'develop',targetHead:'base',deleteBranch:true,mergeMethod:'squash',mergeMethods:['squash','rebase']};
+ const plan={id:'squash-token',kind:'merge-pr',pinnedPR:{number:42},branch:'feature',head:'tip',target:'develop',targetHead:'base',deleteBranch:true,mergeMethod:'squash',mergeMethods:['squash','rebase']};
  const state={suggestedSite:'site',sites:[{id:'site',git:{branch:'feature'}}],action:{siteID:'site',kind:'merge-pr',status:'ready',plan}};
  render(state);
  const select=classNode(root,'merge-method'),confirm=classNode(root,'suggestion-primary');
@@ -360,7 +385,7 @@ test('merge method changes require a fresh confirmation and cannot confirm the p
 
 test('failed merge method preparation restores the confirmed choice',()=>withDocument(async()=>{
  const root=new Element('root'),render=mountSuggestedActions(root,()=>{},()=>Promise.reject(new Error('bridge disconnected')));
- const plan={id:'merge-token',kind:'merge-pr',approvedPR:{number:42},branch:'feature',head:'tip',target:'develop',targetHead:'base',deleteBranch:true,mergeMethod:'squash',mergeMethods:['squash','rebase']};
+ const plan={id:'merge-token',kind:'merge-pr',pinnedPR:{number:42},branch:'feature',head:'tip',target:'develop',targetHead:'base',deleteBranch:true,mergeMethod:'squash',mergeMethods:['squash','rebase']};
  render({suggestedSite:'site',sites:[{id:'site',git:{branch:'feature'}}],action:{siteID:'site',status:'ready',plan}});
  const select=classNode(root,'merge-method');select.value='rebase';await select.onchange();
  assert.equal(select.disabled,false);assert.equal(select.value,'squash');assert.equal(classNode(root,'suggestion-primary').disabled,false);
